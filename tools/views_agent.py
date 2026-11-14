@@ -10,6 +10,7 @@ from .models import CustomTool, WebhookEventJob, UserToolDeployment
 from .services.graph_engine import GraphEngine
 from .services.app_logger import AppLogger
 from .services.webhook_queue import WebhookQueue
+from .services.user_service import UserService
 
 logger = logging.getLogger(__name__)
 
@@ -170,11 +171,13 @@ class AgentRunView(APIView):
         # 1. tool_owner_data
         tool_owner_data = serializer.validated_data.get('tool_owner_data')
         if not tool_owner_data:
+            tool_owner_author_id = tool.author_id if tool else ""
+            owner_profile = UserService.get_user_details(tool_owner_author_id) if tool_owner_author_id else {}
             tool_owner_data = {
-                "user_id": tool.author_id if tool else "",
-                "name": "",
-                "email": "",
-                "phone": "",
+                "user_id": tool_owner_author_id,
+                "name": owner_profile.get("name", ""),
+                "email": owner_profile.get("email", ""),
+                "phone": owner_profile.get("phone", ""),
             }
 
         # 2. deploy_tool_data
@@ -204,11 +207,20 @@ class AgentRunView(APIView):
         # 4. deployer_data
         deployer_data = serializer.validated_data.get('deployer_data')
         if not deployer_data:
+            eff_user_id = user_id or "default_user"
+            deployer_profile = UserService.get_user_details(eff_user_id) if (eff_user_id and eff_user_id != "default_user") else {}
+            deployer_email = (
+                input_data.get("email")
+                or input_data.get("user_email")
+                or (deploy_tool_data or {}).get("personal_email")
+                or (deploy_tool_data or {}).get("user_email")
+                or deployer_profile.get("email", "")
+            )
             deployer_data = {
-                "user_id": user_id or "default_user",
-                "name": input_data.get("name") or input_data.get("user_name") or "",
-                "email": input_data.get("email") or input_data.get("user_email") or (deploy_tool_data or {}).get("personal_email") or "",
-                "phone": input_data.get("phone") or input_data.get("phone_number") or "",
+                "user_id": eff_user_id,
+                "name": input_data.get("name") or input_data.get("user_name") or deployer_profile.get("name", ""),
+                "email": deployer_email,
+                "phone": input_data.get("phone") or input_data.get("phone_number") or deployer_profile.get("phone", ""),
             }
 
         AppLogger.step(

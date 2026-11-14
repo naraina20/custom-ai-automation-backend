@@ -20,6 +20,7 @@ from .services.oauth_service import OAuthService
 from .services.notification_service import NotificationService
 from .services.app_logger import AppLogger
 from .services.webhook_queue import WebhookQueue
+from .services.user_service import UserService
 
 logger = logging.getLogger(__name__)
 
@@ -197,22 +198,25 @@ class WebhookIngestView(APIView):
             or ""
         )
         if not deployer_email and effective_user_id:
-            tok = UserOAuthToken.objects.filter(user_id=effective_user_id).exclude(account_email="").first()
-            if tok and tok.account_email:
-                deployer_email = tok.account_email
+            deployer_email = UserService.get_user_email(effective_user_id)
+
+        deployer_profile = UserService.get_user_details(effective_user_id) if effective_user_id else {}
 
         deployer_data = {
             "user_id": effective_user_id or "",
-            "name": deploy_tool_data.get("user_name") or deploy_tool_data.get("name") or "",
-            "email": deployer_email,
-            "phone": deploy_tool_data.get("phone") or deploy_tool_data.get("phone_number") or "",
+            "name": deploy_tool_data.get("user_name") or deploy_tool_data.get("name") or deployer_profile.get("name", ""),
+            "email": deployer_email or deployer_profile.get("email", ""),
+            "phone": deploy_tool_data.get("phone") or deploy_tool_data.get("phone_number") or deployer_profile.get("phone", ""),
         }
 
+        tool_owner_author_id = tool.author_id if tool else ""
+        tool_owner_profile = UserService.get_user_details(tool_owner_author_id) if tool_owner_author_id else {}
+
         tool_owner_data = {
-            "user_id": tool.author_id if tool else "",
-            "name": "",
-            "email": "",
-            "phone": "",
+            "user_id": tool_owner_author_id,
+            "name": tool_owner_profile.get("name", ""),
+            "email": tool_owner_profile.get("email", ""),
+            "phone": tool_owner_profile.get("phone", ""),
         }
 
         # 3. Endpoint Rate Limiting (Pure Supabase Postgres)

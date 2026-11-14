@@ -383,6 +383,12 @@ def tool_selector_node(state: AgentState) -> Dict[str, Any]:
     webhook_data = state.get("webhook_data")
 
     deployer_email = deployer_data.get("email") or deploy_tool_data.get("email") or deploy_tool_data.get("personal_email")
+    if not deployer_email and user_id and user_id != 'default_user':
+        try:
+            from tools.services.user_service import UserService
+            deployer_email = UserService.get_user_email(user_id)
+        except Exception:
+            pass
     deployer_name = deployer_data.get("name") or deployer_data.get("user_id") or user_id
 
     # 2. Build effective description with confirmed tasks appended
@@ -1308,6 +1314,13 @@ class GraphEngine:
                 "email": (input_data or {}).get("user_email") or (input_data or {}).get("email") or (deploy_tool_data or {}).get("personal_email") or "",
                 "phone": (input_data or {}).get("phone") or "",
             }
+
+        if not deployer_data.get("email") and eff_user_id and eff_user_id != "default_user":
+            try:
+                from tools.services.user_service import UserService
+                deployer_data["email"] = UserService.get_user_email(eff_user_id)
+            except Exception:
+                pass
 
         user_details = deployer_data
         user_tool_data = deploy_tool_data

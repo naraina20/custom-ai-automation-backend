@@ -14,7 +14,13 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # Security and Debug
 SECRET_KEY = config('SECRET_KEY', default='nexus-ai-super-secret-gateway-key-34b8aee8-2026-production')
 DEBUG = config('DEBUG', default=True, cast=bool)
-ALLOWED_HOSTS = config('ALLOWED_HOSTS', default='*,localhost,127.0.0.1', cast=Csv())
+ALLOWED_HOSTS = ['*'] if DEBUG else ['api.customaitools.bodhixtech.in']
+CSRF_TRUSTED_ORIGINS = (
+    ['http://localhost:3000', 'http://127.0.0.1:8000'] if DEBUG
+    else ['https://api.customaitools.bodhixtech.in']
+)
+SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+USE_X_FORWARDED_HOST = True
 
 # Application definition - Daphne must be listed first before staticfiles
 INSTALLED_APPS = [
