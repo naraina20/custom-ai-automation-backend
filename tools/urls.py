@@ -9,6 +9,7 @@ from .views import (
     GoogleCapabilitiesView,
     SharedUserAssetView,
     UpdateCustomToolView,
+    UploadImageView,
 )
 from .views_agent import (
     AgentRunView,
@@ -56,6 +57,7 @@ urlpatterns = [
     path('tools/marketplace/', MarketplaceToolsView.as_view(), name='tools-marketplace'),
     path('tools/my-tools/', MyToolsView.as_view(), name='tools-my-tools'),
     path('tools/deploy/', UserToolDeployView.as_view(), name='tools-deploy'),
+    path('tools/upload-image/', UploadImageView.as_view(), name='tools-upload-image'),
     path('tools/<int:pk>/', UpdateCustomToolView.as_view(), name='tool-update'),
 
     # Failed Webhook OAuth Reauth & Recovery Endpoints

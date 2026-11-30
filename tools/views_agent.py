@@ -4,6 +4,7 @@ from rest_framework import status
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.parsers import JSONParser, FormParser, MultiPartParser
 from rest_framework import serializers
 
 from .models import CustomTool, WebhookEventJob, UserToolDeployment
@@ -11,6 +12,7 @@ from .services.graph_engine import GraphEngine
 from .services.app_logger import AppLogger
 from .services.webhook_queue import WebhookQueue
 from .services.user_service import UserService
+from .services.image_service import FileUploadService, ImageUploadService
 
 logger = logging.getLogger(__name__)
 
@@ -45,8 +47,10 @@ class AgentRunView(APIView):
     Initiates LangGraph workflow execution for a given CustomTool.
     Supports asynchronous execution queueing with real-time socket updates,
     as well as resuming paused HITL executions with reviewer feedback.
+    Handles multipart image uploads for tools with OCR and image inputs.
     """
     permission_classes = [IsAuthenticated]
+    parser_classes = [MultiPartParser, FormParser, JSONParser]
 
     def post(self, request, *args, **kwargs):
         # 1. Check if this is a HITL submission from the review page
@@ -165,6 +169,24 @@ class AgentRunView(APIView):
         if not tool:
             return Response({"error": "Tool not found."}, status=status.HTTP_404_NOT_FOUND)
 
+        # 2a. Match tool.form_schema to detect file inputs, upload files, and attach document metadata
+        input_data_raw = dict(request.data) if hasattr(request.data, 'dict') else (request.data if isinstance(request.data, dict) else {})
+        combined_inputs = dict(input_data)
+        for k, v in input_data_raw.items():
+            if k not in combined_inputs and k not in ['tool_id', 'thread_id', 'deployment_id', 'sync', 'user_id', 'input_data']:
+                combined_inputs[k] = v
+
+        documents = FileUploadService.process_form_files(
+            tool=tool,
+            input_data=combined_inputs,
+            files=request.FILES if hasattr(request, 'FILES') and request.FILES else None,
+            user_id=user_id,
+        )
+
+        input_data = combined_inputs
+        input_data["documents"] = documents
+        
+
         deployment = UserToolDeployment.objects.filter(pk=deployment_id).first() if deployment_id else None
 
         # Standardize 4 Data Fields
@@ -199,10 +221,22 @@ class AgentRunView(APIView):
         else:
             deploy_tool_data.setdefault("requires_hitl", False)
 
-        # 3. webhook_data
-        webhook_data = serializer.validated_data.get('webhook_data')
-        if webhook_data is None:
-            webhook_data = input_data.get("webhook_data") or input_data.get("webhook_payload") or {}
+        # 3. webhook_data (for app runs, input_data is the runtime trigger payload)
+        raw_webhook_data = serializer.validated_data.get('webhook_data')
+        if raw_webhook_data is None:
+            raw_webhook_data = input_data.get("webhook_data") or input_data.get("webhook_payload")
+
+        if isinstance(raw_webhook_data, dict) and raw_webhook_data:
+            webhook_data = dict(input_data)
+            webhook_data.update(raw_webhook_data)
+        else:
+            webhook_data = dict(input_data)
+
+        # Ensure documents are preserved across webhook_data and deploy_tool_data
+        if documents:
+            webhook_data["documents"] = documents
+            if isinstance(deploy_tool_data, dict) and "documents" not in deploy_tool_data:
+                deploy_tool_data["documents"] = documents
 
         # 4. deployer_data
         deployer_data = serializer.validated_data.get('deployer_data')
@@ -233,6 +267,8 @@ class AgentRunView(APIView):
                 "deploy_tool_data_keys": list(deploy_tool_data.keys()),
             }
         )
+
+        print("Documents at views agent ===> ", input_data)
 
         if run_sync:
             try:

@@ -11,6 +11,8 @@ from pathlib import Path
 from django.conf import settings
 from django.core.mail import EmailMessage, EmailMultiAlternatives
 from tools.services.app_logger import AppLogger
+from tools.services.email_service import EmailService
+from tools.services.image_service import FileUploadService, ImageUploadService
 
 logger = logging.getLogger(__name__)
 
@@ -213,33 +215,15 @@ class DocumentExtractorTool:
 
     @classmethod
     def _extract_image_ocr(cls, file_bytes: bytes, ext: str) -> Dict[str, Any]:
-        """Performs OCR and metadata extraction on images using Pillow & pytesseract."""
-        try:
-            from PIL import Image
-            stream = io.BytesIO(file_bytes)
-            img = Image.open(stream)
-            width, height = img.size
-            format_name = img.format
-
-            text = ""
-            ocr_performed = False
-            try:
-                import pytesseract
-                text = pytesseract.image_to_string(img).strip()
-                ocr_performed = True
-            except Exception as ocr_err:
-                logger.warning("Pytesseract OCR unavailable or binary not found: %s", str(ocr_err))
-                text = f"(Image dimensions: {width}x{height}, format: {format_name}. OCR binary not available)"
-
-            return {
-                "status": "success",
-                "file_type": ext,
-                "dimensions": f"{width}x{height}",
-                "ocr_performed": ocr_performed,
-                "text": text or "(No text detected in image)",
-            }
-        except Exception as exc:
-            raise GeneralToolsError(f"Image extraction error: {str(exc)}")
+        """Performs OCR and text extraction on images using package-based ImageExtractorTool (no LLM)."""
+        res = ImageExtractorTool.extract_from_image(file_bytes, cleanup=False)
+        return {
+            "status": "success",
+            "file_type": ext,
+            "text": res.get("text", "") or "(No text detected in image)",
+            "engine": res.get("engine", "rapidocr-onnxruntime"),
+            "lines": res.get("lines", []),
+        }
 
     @classmethod
     def _extract_plain_text(cls, file_bytes: bytes, ext: str) -> Dict[str, Any]:
@@ -249,6 +233,140 @@ class DocumentExtractorTool:
             "file_type": ext,
             "text": text,
         }
+
+
+class ImageExtractorTool:
+    """
+    General tool for image text extraction and optical character recognition (OCR).
+    Uses pure machine learning / computer vision packages (RapidOCR ONNX runtime & Pytesseract)
+    WITHOUT ANY LLM MODEL.
+    Extracts printed text, numbers, receipts, table contents, and key-value fields from image files and bytes.
+    """
+    _engine = None
+
+    @classmethod
+    def _get_engine(cls):
+        if cls._engine is None:
+            try:
+                from rapidocr_onnxruntime import RapidOCR
+                cls._engine = RapidOCR()
+            except Exception as e:
+                logger.warning("RapidOCR initialization warning: %s", e)
+        return cls._engine
+
+    @classmethod
+    def extract_from_image(cls, image_input: Union[str, bytes], cleanup: bool = False) -> Dict[str, Any]:
+        """
+        Extracts plain text from an image file path or raw image bytes without calling any LLM model.
+        Uses pure package-based OCR (RapidOCR / Pytesseract).
+        Optionally cleans up (deletes) the temporary image file from disk if cleanup=True.
+        """
+        import os
+        from PIL import Image
+
+        image_path = None
+        file_bytes = None
+
+        if isinstance(image_input, (bytes, bytearray)):
+            file_bytes = bytes(image_input)
+        elif isinstance(image_input, str):
+            if os.path.exists(image_input):
+                image_path = image_input
+            elif image_input.startswith("data:") and ";base64," in image_input:
+                _, b64 = image_input.split(";base64,", 1)
+                file_bytes = base64.b64decode(b64)
+            elif len(image_input) > 200 and re.match(r'^[A-Za-z0-9+/=\s]+$', image_input[:100]):
+                try:
+                    file_bytes = base64.b64decode(image_input)
+                except Exception:
+                    image_path = image_input
+            else:
+                image_path = image_input
+        else:
+            raise GeneralToolsError(f"Unsupported image input type: {type(image_input).__name__}")
+
+        if image_path and not os.path.exists(image_path):
+            raise GeneralToolsError(f"Image file does not exist on server: {image_path}")
+
+        extracted_text = ""
+        engine_used = "none"
+        text_lines: List[str] = []
+
+        try:
+            # 1. Primary Package Engine: RapidOCR (Neural ONNX OCR package, zero LLM calls)
+            engine = cls._get_engine()
+            if engine:
+                try:
+                    target = image_path if image_path else file_bytes
+                    result, elapse = engine(target)
+                    if result:
+                        text_lines = [line[1] for line in result if len(line) >= 2 and line[1]]
+                        extracted_text = "\n".join(text_lines).strip()
+                        engine_used = "rapidocr-onnxruntime"
+                except Exception as rocr_err:
+                    logger.warning("RapidOCR package error: %s. Trying fallback local OCR.", rocr_err)
+
+            # 2. Secondary Package Engine: Pytesseract if binary is available
+            if not extracted_text:
+                import shutil
+                if shutil.which('tesseract'):
+                    try:
+                        import pytesseract
+                        if image_path:
+                            with Image.open(image_path) as img:
+                                text_res = pytesseract.image_to_string(img).strip()
+                        elif file_bytes:
+                            with Image.open(io.BytesIO(file_bytes)) as img:
+                                text_res = pytesseract.image_to_string(img).strip()
+                        else:
+                            text_res = ""
+                        if text_res:
+                            extracted_text = text_res
+                            text_lines = [ln.strip() for ln in text_res.splitlines() if ln.strip()]
+                            engine_used = "pytesseract"
+                    except Exception as t_err:
+                        logger.warning("Pytesseract package error: %s", t_err)
+
+        except Exception as read_err:
+            if cleanup and image_path:
+                FileUploadService.cleanup_file(image_path)
+            raise GeneralToolsError(f"Could not extract text from image: {str(read_err)}")
+
+        file_deleted = False
+        if cleanup and image_path:
+            file_deleted = FileUploadService.cleanup_file(image_path)
+            AppLogger.step(
+                "ImageExtractorTool",
+                f"Extracted content from '{os.path.basename(image_path)}' via {engine_used}. Temporary file deleted: {file_deleted}."
+            )
+        else:
+            name = os.path.basename(image_path) if image_path else "image"
+            AppLogger.step(
+                "ImageExtractorTool",
+                f"Extracted content from '{name}' via {engine_used} ({len(extracted_text)} chars, {len(text_lines)} lines)."
+            )
+
+        return {
+            "status": "success",
+            "extracted_text": extracted_text,
+            "text": extracted_text,
+            "engine": engine_used,
+            "lines": text_lines,
+            "cleaned_up": file_deleted,
+        }
+
+    @classmethod
+    def execute_plan_item(cls, item: Dict[str, Any], context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Execution handler when ImageExtractorTool is called as a general tool."""
+        image_input = item.get("image_path") or item.get("file_path") or item.get("file_input") or item.get("image")
+        if not image_input:
+            raise GeneralToolsError("Missing required 'image_path' in execution plan item.")
+        cleanup = bool(item.get("cleanup", False))
+        return cls.extract_from_image(image_input, cleanup=cleanup)
+
+
+# Backward compatibility alias
+ImageOcrTool = ImageExtractorTool
 
 
 class ImagesToPdfTool:
@@ -334,6 +452,7 @@ class EmailSenderTool:
         html_body: Optional[str] = None,
         attachments: Optional[List[str]] = None,
         from_email: Optional[str] = None,
+        context: Optional[str] = None,
     ) -> Dict[str, Any]:
         recipients = [to_email] if isinstance(to_email, str) else list(to_email)
         recipients = [e.strip() for e in recipients if e and e.strip()]
@@ -342,9 +461,12 @@ class EmailSenderTool:
             raise GeneralToolsError("Recipient email address (to_email) is required.")
 
         company = getattr(settings, 'COMPANY_NAME', 'BodhixTech')
-        sender = from_email or getattr(settings, 'DEFAULT_FROM_EMAIL', f'{company} <support@bodhixtech.local>')
 
-        AppLogger.debug("EmailSenderTool", f"Attempting SMTP dispatch to: {recipients} | Subject: '{subject}' | From: {sender}")
+        # Detect functional context (welcome -> hello email, support/error -> support email, default -> info email)
+        eff_context = context or EmailService.detect_context(subject, body)
+        sender = from_email or EmailService.get_sender_for_context(eff_context)
+
+        AppLogger.debug("EmailSenderTool", f"Attempting Brevo SMTP dispatch to: {recipients} | Subject: '{subject}' | From: {sender} [Context: {eff_context}]")
 
         try:
             if not html_body:
@@ -369,36 +491,28 @@ class EmailSenderTool:
             else:
                 rendered_html = html_body
 
-            plain_text = body or re.sub(r'<[^<]+?>', '', rendered_html).strip()
-            msg = EmailMultiAlternatives(
+            send_res = EmailService.send_email(
                 subject=subject,
-                body=plain_text,
+                message=body or "",
+                recipient_list=recipients,
+                html_message=rendered_html,
                 from_email=sender,
-                to=recipients,
+                context=eff_context,
+                attachments=attachments,
+                fail_silently=False,
             )
-            msg.attach_alternative(rendered_html, "text/html")
-
-            # Attach files if provided
-            if attachments:
-                for file_path in attachments:
-                    if os.path.exists(file_path):
-                        msg.attach_file(file_path)
-                    else:
-                        logger.warning("Attachment path does not exist: %s", file_path)
-
-            msg.send(fail_silently=False)
-            logger.info("Email dispatched successfully to %s: '%s'", recipients, subject)
-            AppLogger.debug("EmailSenderTool", f"SUCCESS! Email delivered to {recipients}")
 
             return {
                 "status": "success",
                 "recipients": recipients,
                 "subject": subject,
+                "sender": sender,
+                "context": eff_context,
                 "attachments_count": len(attachments or []),
             }
 
         except Exception as exc:
-            logger.error("Failed to send email via SMTP: %s", str(exc), exc_info=True)
+            logger.error("Failed to send email via Brevo SMTP: %s", str(exc), exc_info=True)
             AppLogger.error("EmailSenderTool", f"FAILED to deliver email to {recipients}: {exc}", exc=exc)
             raise GeneralToolsError(f"Email delivery failed: {str(exc)}")
 
@@ -411,13 +525,25 @@ class EmailSenderTool:
         body = item.get("body", "")
         html_body = item.get("html_body")
         attachments = item.get("attachments")
+
+        email_context = item.get("context") or item.get("recipient_type")
         send_res = cls.send(
             to_email=to_email,
             subject=subject,
             body=body,
             html_body=html_body,
             attachments=attachments,
+            context=email_context,
         )
+
+        # Cleanup temporary files attached to the email
+        if attachments and isinstance(attachments, list):
+            for att_path in attachments:
+                try:
+                    FileUploadService.cleanup_file(str(att_path))
+                except Exception:
+                    pass
+
         return {
             "success": True,
             "to_email": to_email,
@@ -687,7 +813,9 @@ GENERAL_TOOLS_REGISTRY: Dict[str, Dict[str, Any]] = {
             "  * When a record contains an email address: set 'to_email' to that address, 'recipient_type': 'client', 'is_fallback_to_personal': false.\n"
             "  * When a record lacks an email address: look for the deployer's email in 'user_tool_data' (e.g. personal_email, email) or 'user_details'. Set 'to_email' to that deployer email, 'recipient_type': 'personal', and 'is_fallback_to_personal': true.\n"
             "- Email Content:\n"
-            "  * Dynamically generate tailored, professional 'subject' and 'body' (or HTML) for each item. For personal fallback emails, explicitly mention in the subject and body that the client had no email and their record is being forwarded to the deployer."
+            "  * Dynamically generate tailored, professional 'subject' and 'body' (or HTML) for each item. For personal fallback emails, explicitly mention in the subject and body that the client had no email and their record is being forwarded to the deployer.\n"
+            "- Attachments:\n"
+            "  * If any files are marked as available email attachments in the prompt context, include their exact file paths in the 'attachments' array."
         ),
         "schema": {
             "type": "object",
@@ -709,7 +837,12 @@ GENERAL_TOOLS_REGISTRY: Dict[str, Dict[str, Any]] = {
                             "body": {"type": "string", "description": "Concise, professional email body text or HTML template summarizing the relevant data."},
                             "recipient_type": {"type": "string", "enum": ["client", "personal", "internal"]},
                             "is_fallback_to_personal": {"type": "boolean", "description": "True if this email is sent to personal_email because the client record had no email, else false."},
-                            "client_identifier": {"type": "string", "description": "Name, ID, or reference for this client record."}
+                            "client_identifier": {"type": "string", "description": "Name, ID, or reference for this client record."},
+                            "attachments": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "Optional list of local file paths to attach to this email."
+                            }
                         },
                         "required": ["to_email", "subject", "body"]
                     }
@@ -845,6 +978,37 @@ GENERAL_TOOLS_REGISTRY: Dict[str, Dict[str, Any]] = {
         "input_types": ["file_path", "base64", "bytes"],
         "capabilities": ["pdf_parsing", "docx_parsing", "excel_parsing", "csv_parsing", "ocr"],
         "prompt_instruction": "Extracts raw text, table structures, and data from uploaded documents (PDF, Word, Excel, CSV, or Images OCR).",
+    },
+    "image_extractor": {
+        "name": "image_extractor",
+        "title": "Image Text Extractor (OCR)",
+        "type": "preprocessor",
+        "description": "Extracts text, numbers, receipts, table contents, and words from image files using machine learning OCR packages (RapidOCR / Pytesseract) without using an LLM model.",
+        "input_types": ["image_path", "file_path", "bytes"],
+        "capabilities": ["image_text_extraction", "ocr"],
+        "prompt_instruction": "Extracts plain text and numbers from images using package-based OCR without LLM models.",
+        "supported_execution_modes": ["single", "per_item"],
+        "required_item_fields": ["image_path"],
+        "executor": ImageExtractorTool.execute_plan_item,
+        "schema_instructions": "- Provide 'image_path' pointing to the image file to extract text from.",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "tool": {"type": "string", "enum": ["image_extractor"]},
+                "execution_mode": {"type": "string", "enum": ["single", "per_item"]},
+                "items": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "image_path": {"type": "string", "description": "Local file path or image data."}
+                        },
+                        "required": ["image_path"]
+                    }
+                }
+            },
+            "required": ["tool", "execution_mode", "items"]
+        }
     },
     "google_action": {
         "name": "google_action",
@@ -1098,6 +1262,7 @@ class ToolCatalogManager:
         available_tool_names = cls.get_all_tool_names()
 
         company = getattr(settings, 'COMPANY_NAME', 'BodhixTech')
+
         eval_prompt = f"""You are the Master Agent Tool Selector for {company}.
 The execution engine has already received and ingested the inbound webhook trigger / user request payload.
 Our toolbox contains the following General Action Tools to process the data and perform actions:

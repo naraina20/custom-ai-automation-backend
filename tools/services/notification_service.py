@@ -7,6 +7,7 @@ from django.conf import settings
 from django.core.mail import send_mail
 from django.template.loader import render_to_string
 from django.utils import timezone
+from tools.services.email_service import EmailService
 
 logger = logging.getLogger(__name__)
 
@@ -133,12 +134,12 @@ class NotificationService:
                 f"Review & Approve: {approval_url}\n"
             )
 
-            send_mail(
+            EmailService.send_email(
                 subject=f"[{company_name}] Action Authorization Required: {tool_title}",
                 message=plain_message,
-                from_email=getattr(settings, 'DEFAULT_FROM_EMAIL', support_email),
                 recipient_list=[target_email],
                 html_message=html_message,
+                context="support",
                 fail_silently=True,
             )
             logger.info("HITL email dispatched to %s for thread %s", target_email, thread_id)
@@ -186,12 +187,12 @@ class NotificationService:
                 f"Re-authenticate at: {reauth_url}\n"
             )
 
-            send_mail(
+            EmailService.send_email(
                 subject=f"[{company_name}] OAuth Re-authentication Needed for {tool_title}",
                 message=plain_message,
-                from_email=getattr(settings, 'DEFAULT_FROM_EMAIL', support_email),
                 recipient_list=[target_email],
                 html_message=html_message,
+                context="support",
                 fail_silently=True,
             )
             logger.info("Webhook OAuth failure alert sent to %s for job %s", target_email, job_id)
@@ -258,11 +259,11 @@ class NotificationService:
                 f"— {company_name}"
             )
 
-            send_mail(
+            EmailService.send_email(
                 subject=f"[{company_name}] Execution Warning: {len(failed_items)} item(s) failed in {tool_title}",
                 message=plain_message,
-                from_email=getattr(settings, 'DEFAULT_FROM_EMAIL', support_email),
                 recipient_list=[target_email],
+                context="support",
                 fail_silently=True,
             )
             logger.info("Tool failure alert email dispatched to %s for tool '%s'", target_email, tool_title)
@@ -312,16 +313,48 @@ class NotificationService:
                     f"Details: {clean_err or clean_sum}\n\n"
                     f"— {company_name}"
                 )
-                send_mail(
+                EmailService.send_email(
                     subject=f"[{company_name}] Webhook Execution Alert: {tool_title}",
                     message=plain_message,
-                    from_email=getattr(settings, 'DEFAULT_FROM_EMAIL', support_email),
                     recipient_list=[target_email],
+                    context="info",
                     fail_silently=True,
                 )
                 logger.info("Webhook failure email alert sent to %s for tool '%s'", target_email, tool_title)
             except Exception as mail_err:
                 logger.warning("Failed to dispatch webhook failure email alert: %s", str(mail_err))
+
+    @classmethod
+    def send_welcome_email(
+        cls,
+        user_email: str,
+        user_name: Optional[str] = None,
+        custom_message: Optional[str] = None,
+    ) -> None:
+        """
+        Dispatches onboarding/welcome email using the dedicated BRAVO_HELLO_EMAIL address.
+        """
+        company_name = getattr(settings, 'COMPANY_NAME', 'BodhixTech')
+        greeting_name = user_name or "Valued Member"
+        body = custom_message or (
+            f"Hello {greeting_name},\n\n"
+            f"Welcome to {company_name}! Your agent automation workspace is now active and ready.\n"
+            f"You can create, deploy, and monitor AI-driven workflows across email, webhooks, and Google integrations.\n\n"
+            f"If you have any questions, feel free to reply to this email.\n\n"
+            f"Warm regards,\n"
+            f"The {company_name} Team"
+        )
+        try:
+            EmailService.send_email(
+                subject=f"Welcome to {company_name}!",
+                message=body,
+                recipient_list=[user_email],
+                context="welcome",
+                fail_silently=True,
+            )
+            logger.info("Welcome email sent to %s via hello email sender", user_email)
+        except Exception as exc:
+            logger.warning("Failed to send welcome email to %s: %s", user_email, exc)
 
     @classmethod
     def broadcast_step_progress(

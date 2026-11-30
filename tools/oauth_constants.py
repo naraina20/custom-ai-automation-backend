@@ -84,7 +84,7 @@ DEFAULT_GITHUB_TOKEN_EXPIRY_SECONDS = 28800
 # ==============================================================================
 GOOGLE_OAUTH_SUCCESS_EVENT = "GOOGLE_OAUTH_SUCCESS"
 GOOGLE_OAUTH_ERROR_EVENT = "GOOGLE_OAUTH_ERROR"
-GOOGLE_OAUTH_BROADCAST_CHANNEL = "nexus_google_oauth"
+GOOGLE_OAUTH_BROADCAST_CHANNEL = "customaitools_google_oauth"
 GOOGLE_OAUTH_LOCAL_STORAGE_KEY = "google_oauth_completed"
 
 # ==============================================================================

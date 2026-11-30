@@ -77,6 +77,14 @@ class WebhookQueue:
                     if k not in payload:
                         payload[k] = v
 
+            # Explicitly propagate documents if present in raw_payload or deploy_tool_data
+            job_docs = (
+                (raw_payload.get("documents") if isinstance(raw_payload, dict) else None)
+                or (job.deploy_tool_data.get("documents") if isinstance(job.deploy_tool_data, dict) else None)
+            )
+            if job_docs:
+                payload["documents"] = job_docs
+
             execution_response = GraphEngine.run_flow(
                 tool_id=job.tool.id,
                 input_data=payload,
