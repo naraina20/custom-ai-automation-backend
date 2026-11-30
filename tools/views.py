@@ -1,3 +1,4 @@
+import json
 import logging
 from django.conf import settings
 from django.utils import timezone
@@ -5,6 +6,7 @@ from rest_framework import status, serializers
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.parsers import MultiPartParser, FormParser
 
 from .models import CustomTool, GoogleProductCapability, SharedUserAsset
 from .serializers import (
@@ -17,6 +19,16 @@ from .serializers import (
 )
 from .services.llm_router import LLMRouter
 from .services.google_executor import GoogleExecutorService, PLATFORM_SERVICE_ACCOUNT_EMAIL
+from .schemas import (
+    EMPTY_FORM_SCHEMA,
+    EMPTY_FORM_SCHEMA_STR,
+    SUPPORTED_TOOL_RESPONSE_SCHEMA,
+    UNSUPPORTED_FALLBACK_RESPONSE_SCHEMA,
+    DEFAULT_SCHEMA_GENERATOR_DEFAULTS,
+    TOOL_GENERATOR_SCHEMAS,
+    SUPPORTED_TOOL_FORMAT_STR,
+    UNSUPPORTED_FALLBACK_FORMAT_STR,
+)
 from core.logger import app_logger
 
 logger = logging.getLogger(__name__)
@@ -59,7 +71,7 @@ Your goal is to parse a natural language tool description into a clean, minimal,
            "<Alternative 2: e.g. Dispatch outbound notification emails or status updates upon processing>",
            "<Alternative 3: e.g. Read input data from a shared Google Sheet or Google Drive folder instead>"
          ]
-     * When fallback_triggered is true, set add_gmail_oauth_flag: false, title: "", description: "", form_schema: {{"type": "object", "properties": {{}}, "required": []}}, requires_oauth: false, oauth_provider: "none".
+     * When fallback_triggered is true, set add_gmail_oauth_flag: false, title: "", description: "", form_schema: {EMPTY_FORM_SCHEMA_STR}, requires_oauth: false, oauth_provider: "none".
 
 2. INTELLIGENT GMAIL DETECTION:
    - Strictly avoid primitive string keyword matching (such as just looking for the word "email").
@@ -81,56 +93,16 @@ Your goal is to parse a natural language tool description into a clean, minimal,
    - "requires_oauth": true ONLY if Google products other than Gmail are required (e.g. Sheets, Drive, Docs, Forms, Calendar, Meet) or third-party OAuth (GitHub). Keep FALSE if only Gmail or email dispatch is used, or if no OAuth is required (sending email via Gmail OAuth vs App Password is a choice made by the user when deploying).
    - "oauth_provider": "google" if non-Gmail Google products (Sheets, Drive, etc.) are used; "github" for GitHub; otherwise "none".
    - "requires_hitl": Keep FALSE by default. Set to TRUE ONLY if human approval / manual review was explicitly requested.
-   - "form_schema": Define ONLY up to MAX 3 input properties for user configuration. Supported field types: "string", "number", "boolean". If the tool is driven by an inbound webhook (receives external payload directly at its webhook URL), NEVER create dummy manual input fields like "payload", "webhook_data", or "webhook_response". If no user parameters are required, return {{"type": "object", "properties": {{}}, "required": []}}.
+   - "form_schema": Define ONLY up to MAX 3 input properties for user configuration. Supported field types: "string", "number", "boolean", "file". If the tool processes an input file, document, or image (receipt, invoice, document scan, pdf, photo, etc.), define a file field with type "file", e.g. "document": {{"type": "file", "title": "Document File", "description": "Upload document or image file"}}. If the tool is driven by an inbound webhook (receives external payload directly at its webhook URL), NEVER create dummy manual input fields like "payload", "webhook_data", or "webhook_response". If no user parameters are required, return {EMPTY_FORM_SCHEMA_STR}.
 
 === EXACT OUTPUT FORMAT (JSON ONLY) ===
 Return ONLY a valid, compact JSON object matching one of the following schemas:
 
 If Unsupported (Fallback Triggered):
-{{
-  "fallback_triggered": true,
-  "fallback_reason": "<Clear explanation>",
-  "fallback_alternatives": [
-    "<Alternative option 1>",
-    "<Alternative option 2>",
-    "<Alternative option 3>"
-  ],
-  "add_gmail_oauth_flag": false,
-  "google_products_detected": ["Gmail"],
-  "google_auth_flow_required": "none",
-  "title": "",
-  "description": "",
-  "requires_oauth": false,
-  "oauth_provider": "none",
-  "requires_hitl": false,
-  "form_schema": {{"type": "object", "properties": {{}}, "required": []}}
-}}
+{UNSUPPORTED_FALLBACK_FORMAT_STR}
 
 If Supported:
-{{
-  "fallback_triggered": false,
-  "fallback_reason": null,
-  "fallback_alternatives": [],
-  "add_gmail_oauth_flag": <true|false>,
-  "google_products_detected": ["<Product1>", "<Product2>"],
-  "google_auth_flow_required": "<both|gmail|drive_workspace|none>",
-  "title": "<Concise Tool Title>",
-  "description": "<Clear description>",
-  "requires_oauth": <true|false>,
-  "oauth_provider": "<google|github|none>",
-  "requires_hitl": false,
-  "form_schema": {{
-    "type": "object",
-    "properties": {{
-      "<param_name>": {{
-        "type": "<string|number|boolean>",
-        "title": "<Label>",
-        "description": "<Field instruction>"
-      }}
-    }},
-    "required": ["<list of required param_names>"]
-  }}
-}}
+{SUPPORTED_TOOL_FORMAT_STR}
 Do NOT include markdown fences, conversational filler, or commentary. Output purely the JSON object.
 """
 
@@ -284,17 +256,7 @@ class GenerateSchemaView(APIView):
             if not isinstance(generated_data, dict):
                 generated_data = {}
 
-            defaults = {
-                "fallback_triggered": False,
-                "fallback_reason": None,
-                "fallback_alternatives": [],
-                "add_gmail_oauth_flag": False,
-                "google_products_detected": [],
-                "google_auth_flow_required": "none",
-                "requires_oauth": False,
-                "oauth_provider": "none",
-                "form_schema": {"type": "object", "properties": {}, "required": []},
-            }
+            defaults = dict(DEFAULT_SCHEMA_GENERATOR_DEFAULTS)
             if "requires_hitl" in generated_data:
                 del generated_data["requires_hitl"]
             for k, v in defaults.items():
@@ -553,9 +515,9 @@ class UpdateCustomToolView(APIView):
             ]
 
         if isinstance(new_fields, list) and new_fields:
-            schema = tool.form_schema or {"type": "object", "properties": {}, "required": []}
+            schema = tool.form_schema or dict(EMPTY_FORM_SCHEMA)
             if not isinstance(schema, dict):
-                schema = {"type": "object", "properties": {}, "required": []}
+                schema = dict(EMPTY_FORM_SCHEMA)
             properties = schema.setdefault("properties", {})
             required_list = schema.setdefault("required", [])
 
@@ -583,4 +545,40 @@ class UpdateCustomToolView(APIView):
         tool.save()
         serializer = CustomToolSerializer(tool, context={'request': request})
         return Response(serializer.data, status=status.HTTP_200_OK)
+
+
+class UploadImageView(APIView):
+    """
+    POST /api/tools/upload-image/
+    Receives an image file via multipart/form-data, stores it in the temporary upload folder,
+    and returns its file path and metadata for tool execution.
+    """
+    permission_classes = [IsAuthenticated]
+    parser_classes = [MultiPartParser, FormParser]
+
+    def post(self, request, *args, **kwargs):
+        from tools.services.image_service import FileUploadService, ImageUploadService
+
+        uploaded_file = request.FILES.get('image') or request.FILES.get('file')
+        if not uploaded_file:
+            return Response(
+                {"error": "No image file provided in request.FILES ('image' or 'file')."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        user_id = getattr(request.user, 'user_id', None) or getattr(request.user, 'username', 'default_user')
+        try:
+            image_path = FileUploadService.save_uploaded_file(uploaded_file, user_id=user_id)
+            return Response({
+                "status": "success",
+                "image_path": image_path,
+                "filename": uploaded_file.name,
+                "size": uploaded_file.size,
+            }, status=status.HTTP_201_CREATED)
+        except Exception as exc:
+            logger.error("Failed to upload image: %s", exc, exc_info=True)
+            return Response(
+                {"error": f"Failed to upload image: {str(exc)}"},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )
 

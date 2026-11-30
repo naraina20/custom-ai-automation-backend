@@ -1,11 +1,12 @@
-from tools.models import WebhookEventJob
+import os
+from pathlib import Path
 import base64
 import json
 import logging
 import operator
 import re
 import uuid
-from typing import Annotated, Any, Dict, Iterator, List, Optional, Sequence, Tuple, TypedDict
+from typing import Annotated, Any, Dict, Iterator, List, Optional, Sequence, Tuple, TypedDict, Union
 
 import requests
 from asgiref.sync import sync_to_async
@@ -29,19 +30,14 @@ from tools.models import (
     LangGraphCheckpointModel,
     LangGraphCheckpointWriteModel,
     UserOAuthToken,
-    GoogleProductCapability,
-    SharedUserAsset,
+    WebhookEventJob,
 )
 from tools.services.notification_service import NotificationService
 from tools.services.oauth_service import OAuthService
-from tools.services.google_executor import (
-    GoogleExecutorService,
-    execute_google_action,
-    AssetQuarantineError,
-    PLATFORM_SERVICE_ACCOUNT_EMAIL,
-)
 from tools.services.general_tools import (
     DocumentExtractorTool,
+    ImageExtractorTool,
+    ImageOcrTool,
     ImagesToPdfTool,
     EmailSenderTool,
     ApiCallerTool,
@@ -51,6 +47,8 @@ from tools.services.general_tools import (
 )
 from tools.services.llm_router import LLMRouter
 from tools.services.app_logger import AppLogger
+from tools.services.image_service import FileUploadService, ImageUploadService
+from tools.schemas import CONTEXT_CREATOR_FORMAT_STR
 
 logger = logging.getLogger(__name__)
 
@@ -352,6 +350,11 @@ class AgentState(TypedDict):
     google_capability_context: Optional[Dict[str, Any]]
     is_app_execution: Optional[bool]
 
+    # Document Input & Processing Pipeline fields
+    documents: Optional[Union[Dict[str, Any], List[Dict[str, Any]]]]
+    extracted_context: Optional[str]
+    email_attachments: Optional[List[str]]
+
 
 # ---------------------------------------------------------------------------
 # 3. LangGraph Graph Nodes
@@ -362,7 +365,7 @@ def tool_selector_node(state: AgentState) -> Dict[str, Any]:
     Evaluates the user's AI-Tool description against our available General Tools registry.
     Uses High Reasoning LLM to select which General Tools must be used and returns an
     ORDERED ARRAY of tool names in the exact sequence they should be executed (e.g. ["send_email", "api_call"]).
-    Note: Document extraction is not performed here; it will be handled via general tools when requested.
+    Note: Document extraction is not performed here; it will be handled in the Context Creator Node.
     """
     tool_id = state["tool_id"]
     input_data = state.get("input_data", {})
@@ -383,6 +386,12 @@ def tool_selector_node(state: AgentState) -> Dict[str, Any]:
     webhook_data = state.get("webhook_data")
 
     deployer_email = deployer_data.get("email") or deploy_tool_data.get("email") or deploy_tool_data.get("personal_email")
+    if not deployer_email and user_id and user_id != 'default_user':
+        try:
+            from tools.services.user_service import UserService
+            deployer_email = UserService.get_user_email(user_id)
+        except Exception:
+            pass
     deployer_name = deployer_data.get("name") or deployer_data.get("user_id") or user_id
 
     # 2. Build effective description with confirmed tasks appended
@@ -390,16 +399,19 @@ def tool_selector_node(state: AgentState) -> Dict[str, Any]:
     if getattr(tool, 'tasks', None) and tool.tasks.strip():
         effective_description += f"\n\nConfirmed Step-by-Step Execution Tasks:\n{tool.tasks.strip()}"
 
-    # 3. Ordered Tool Selection via High Reasoning LLM
+    # 3. Ordered Tool Selection via High Reasoning LLM (ignoring input files)
     decision = ToolCatalogManager.decide_required_tools(
         description=effective_description,
     )
     selected_tools = decision.get("selected_tools") or []
+    # Ensure image_extractor / image_ocr / document_extractor are excluded from destination action tools
+    selected_tools = [t for t in selected_tools if t not in ["image_extractor", "image_ocr", "document_extractor"]]
+
     if not selected_tools:
         # Fallback to data_response if no specific action tools matched
         selected_tools = ["data_response"]
 
-    # 3. Resolve OAuth if required (tool requires oauth, google products present, or deployment email_service == 'gmail')
+    # 4. Resolve OAuth if required (tool requires oauth, google products present, or deployment email_service == 'gmail')
     auth_token = None
     has_non_gmail_google = any(
         str(p).lower().strip() not in ['gmail', 'mail', 'email', 'none', '']
@@ -436,6 +448,9 @@ def tool_selector_node(state: AgentState) -> Dict[str, Any]:
         "webhook_data": webhook_data,
         "deployer_data": deployer_data,
         "tool_owner_data": tool_owner_data,
+        "google_products": getattr(tool, "google_products", []) if tool else [],
+        "add_gmail_oauth_flag": getattr(tool, "add_gmail_oauth_flag", False) if tool else False,
+        "google_auth_mode": (deploy_tool_data or {}).get("google_auth_mode") or (getattr(tool, "google_auth_mode", "none") if tool else "none"),
         # Backward compatibility aliases:
         "user_details": deployer_data,
         "user_tool_data": deploy_tool_data,
@@ -462,87 +477,282 @@ def tool_selector_node(state: AgentState) -> Dict[str, Any]:
     return out_payload
 
 
-def google_capability_node(state: AgentState) -> Dict[str, Any]:
+def format_sheet_planner_context(raw_context: str, max_columns_threshold: int = 6) -> str:
     """
-    Dedicated Node: Google Capability Validator
-    Cross-checks the selected tools and tool context against the Google Product Capabilities Matrix.
-    Strictly verifies that:
-    1. Only supported products (Gmail, Calendar, Docs, Drive, Forms, Meet, Sheets) are utilized.
-    2. Gmail access is strictly restricted to outbound send (gmail.send). Any inbox read or modify action is rejected.
-    3. Flags whether add_gmail_oauth_flag is active.
+    Processes and optimizes Google Sheet context for the LLM planner:
+    Checks if the spreadsheet has a high number of columns (>= max_columns_threshold).
+    If so, retains only 1 row of data/sample instructions and drops any extra rows.
+    """
+    if not raw_context or not raw_context.strip():
+        return ""
+
+    text = raw_context.strip()
+    lines = text.splitlines()
+
+    col_count = 0
+    for line in lines:
+        if "Exact Column Headers (" in line and "columns" in line:
+            try:
+                match = re.search(r'Exact Column Headers \((\d+)\s+columns', line)
+                if match:
+                    col_count = int(match.group(1))
+            except Exception:
+                pass
+            break
+
+    # If wide table with many columns, keep only 1 row data/sample and drop other ones
+    if col_count >= max_columns_threshold:
+        filtered_lines = []
+        for line in lines:
+            line_lower = line.lower().strip()
+            # Drop extra sample rows or multi-row repetitions
+            if any(marker in line_lower for marker in ["row 2:", "row 3:", "sample row 2", "sample row 3", "second row"]):
+                continue
+            filtered_lines.append(line)
+
+        filtered_lines.append(f"\n[Sheet Context Rule]: Table has {col_count} columns (wide table). Keep and output exactly 1 row of data in values; drop other rows.")
+        return "\n".join(filtered_lines)
+
+    return text
+
+
+def context_creator_node(state: AgentState) -> Dict[str, Any]:
+    """
+    Node 2 (Context Creator):
+    Evaluates input files/documents against tool description and confirmed tasks using LLM reasoning.
+    Determines whether each input file should be:
+    - 'extraction': extract text/tabular content via OCR/Document Extractor to provide context for downstream tools.
+    - 'email_attach': attach the file directly to outgoing email(s).
+    - ignored if neither condition is satisfied.
+    Executes required extractions, deletes extraction-only files immediately from disk,
+    retains email_attach files, and populates extracted_context and email_attachments in AgentState.
     """
     if state.get("error"):
         return {}
 
     tool_id = state["tool_id"]
-    tool = CustomTool.objects.filter(pk=tool_id).first()
-    selected_tools = state.get("selected_tools", [])
-    google_products = (tool.google_products if tool else []) or []
-    add_gmail_oauth_flag = tool.add_gmail_oauth_flag if tool else False
-    google_auth_mode = tool.google_auth_mode if tool else 'none'
+    try:
+        tool = CustomTool.objects.get(pk=tool_id)
+    except CustomTool.DoesNotExist:
+        return {"error": f"Tool #{tool_id} does not exist."}
 
-    is_google_active = (
-        "google_action" in selected_tools
-        or bool(google_products)
-        or add_gmail_oauth_flag
-        or (tool and tool.oauth_provider == "google")
-    )
+    raw_docs = state.get("documents")
+    if not raw_docs:
+        raw_docs = (state.get("input_data") or {}).get("documents")
+
+    # Flatten and normalize documents from dict/list structure to handle both single and multiple files per key
+    flat_docs: List[Dict[str, Any]] = []
+    if isinstance(raw_docs, dict):
+        for key, val in raw_docs.items():
+            if isinstance(val, list):
+                for item in val:
+                    if isinstance(item, dict):
+                        doc_item = dict(item)
+                        doc_item.setdefault("input_key", key)
+                        doc_item.setdefault("field_name", key)
+                        flat_docs.append(doc_item)
+            elif isinstance(val, dict):
+                doc_item = dict(val)
+                doc_item.setdefault("input_key", key)
+                doc_item.setdefault("field_name", key)
+                flat_docs.append(doc_item)
+    elif isinstance(raw_docs, list):
+        for idx, item in enumerate(raw_docs):
+            if isinstance(item, dict):
+                doc_item = dict(item)
+                doc_item.setdefault("input_key", item.get("field_name") or f"file_{idx+1}")
+                doc_item.setdefault("field_name", item.get("field_name") or f"file_{idx+1}")
+                flat_docs.append(doc_item)
+
+    if flat_docs:
+        state["documents"] = raw_docs
+        AppLogger.step(
+            "Node 2: Context Creator",
+            f"Input files detected: {len(flat_docs)} document(s) available for processing/extraction.",
+            details={
+                "documents": [
+                    {
+                        "input_key": d.get("input_key"),
+                        "file_name": d.get("file_name"),
+                        "file_type": d.get("file_type"),
+                        "field_name": d.get("field_name"),
+                        "file_path": d.get("file_path"),
+                    }
+                    for d in flat_docs
+                ]
+            }
+        )
+    else:
+        AppLogger.step("Node 2: Context Creator", "No input files detected. Continuing with empty file context.")
+        return {
+            "extracted_context": "",
+            "email_attachments": [],
+            "messages": [
+                {"role": "assistant", "content": "Node 2: Context Creator checked input files. None detected."}
+            ]
+        }
+
+    company = getattr(settings, 'COMPANY_NAME', 'BodhixTech')
+    effective_description = tool.description
+    if getattr(tool, 'tasks', None) and tool.tasks.strip():
+        effective_description += f"\n\nConfirmed Step-by-Step Execution Tasks:\n{tool.tasks.strip()}"
+
+    docs_summary = [
+        {
+            "input_key": d.get("input_key") or d.get("field_name") or "file",
+            "field_name": d.get("field_name") or d.get("input_key") or "file",
+            "original_name": d.get("original_name") or d.get("name") or d.get("file_name"),
+            "file_name": d.get("file_name"),
+            "file_path": d.get("file_path"),
+            "file_type": d.get("file_type"),
+        }
+        for d in flat_docs
+    ]
+
+    eval_prompt = f"""You are the Master Agent Context Creator for {company}.
+Analyze the user's tool instructions and the provided input files to decide how each file must be processed.
+
+AI-Tool Title: {tool.title}
+AI-Tool Description & Tasks:
+"{effective_description}"
+
+Input Files Provided:
+{json.dumps(docs_summary, indent=2)}
+
+Your Goal:
+Determine for EACH input file whether:
+1. "extraction": The tool needs to read, OCR, or extract text, numbers, receipt items, invoice data, or document contents from the file so that subsequent tools (e.g. generating email body, writing spreadsheet rows, API payloads) can use that extracted text as context.
+2. "email_attach": The tool needs to attach the actual file as an email attachment when sending an email (e.g. "email the attached document to client", "forward receipt as attachment").
+3. If an input file is NOT needed for extraction and NOT needed as an email attachment according to the tool description and tasks, DO NOT include it in either list (it will be safely ignored).
+
+Return ONLY a valid JSON object matching this exact schema:
+{CONTEXT_CREATOR_FORMAT_STR}
+"""
+    try:
+        llm_res = LLMRouter.route_completion(
+            messages=[
+                {"role": "system", "content": "You are a production workflow context planner. Return valid JSON only."},
+                {"role": "user", "content": eval_prompt}
+            ],
+            json_mode=True,
+            temperature=0.1,
+            tier="reasoning",
+        )
+        if isinstance(llm_res, dict):
+            decision_data = llm_res
+        else:
+            decision_data = json.loads(str(llm_res))
+    except Exception as llm_err:
+        logger.warning("Context Creator LLM reasoning error: %s. Defaulting to extraction for all files.", llm_err)
+        decision_data = {
+            "extraction": docs_summary,
+            "email_attach": [],
+            "reasoning": f"Fallback: extraction defaulted due to: {llm_err}"
+        }
+
+    extraction_items = decision_data.get("extraction") or []
+    email_attach_items = decision_data.get("email_attach") or []
 
     AppLogger.step(
-        "Google Capability Node",
-        f"Verifying Google capabilities for '{tool.title if tool else tool_id}': active={is_google_active}, gmail_send={add_gmail_oauth_flag}, products={google_products}"
+        "Node 2: Context Creator",
+        f"Context evaluation: {len(extraction_items)} file(s) to extract, {len(email_attach_items)} file(s) to attach to email.",
+        details={
+            "files_to_extract": [item.get("file_name") for item in extraction_items],
+            "files_to_attach": [item.get("file_name") for item in email_attach_items],
+            "reasoning": decision_data.get("reasoning", "")
+        }
     )
 
-    if not is_google_active:
-        return {
-            "google_products": google_products,
-            "add_gmail_oauth_flag": add_gmail_oauth_flag,
-            "google_auth_mode": google_auth_mode,
-            "quarantined_assets_verified": False,
+    email_attach_paths = set(
+        str(item.get("file_path")) for item in email_attach_items if item.get("file_path")
+    )
+
+    extracted_sections = []
+
+    for item in extraction_items:
+        f_path = str(item.get("file_path", "")).strip()
+        f_name = item.get("file_name") or (Path(f_path).name if f_path else "document")
+        f_type = item.get("file_type") or FileUploadService.determine_file_type(f_path)
+
+        if not f_path or not os.path.exists(f_path):
+            continue
+
+        extracted_text = ""
+        try:
+            if f_type == "image":
+                ocr_res = ImageExtractorTool.extract_from_image(f_path, cleanup=False)
+                extracted_text = ocr_res.get("extracted_text") or ocr_res.get("text") or ""
+                AppLogger.step(
+                    "Node 2: Context Creator",
+                    f"Extracted image text from '{f_name}' using package OCR ({ocr_res.get('engine', 'package')}): {len(extracted_text)} characters."
+                )
+            elif f_type in ["pdf", "csv", "document", "text"]:
+                with open(f_path, "rb") as f:
+                    file_bytes = f.read()
+                ext = Path(f_path).suffix.lstrip('.').lower() or "txt"
+                doc_res = DocumentExtractorTool.extract(file_bytes, ext)
+                extracted_text = doc_res.get("text") or ""
+            else:
+                with open(f_path, "rb") as f:
+                    file_bytes = f.read()
+                ext = Path(f_path).suffix.lstrip('.').lower() or "txt"
+                doc_res = DocumentExtractorTool.extract(file_bytes, ext)
+                extracted_text = doc_res.get("text") or ""
+        except Exception as ex_err:
+            logger.error("Extraction error for '%s': %s", f_path, ex_err, exc_info=True)
+            extracted_text = f"[Extraction error: {ex_err}]"
+
+        if extracted_text.strip():
+            extracted_sections.append(
+                f"=== Content from {f_name} ({f_type}) ===\n{extracted_text.strip()}"
+            )
+
+        # File cleanup rule:
+        # If the file is NOT marked for email_attach, delete it immediately from disk!
+        if f_path not in email_attach_paths:
+            FileUploadService.cleanup_file(f_path)
+
+    final_extracted_context = "\n\n".join(extracted_sections).strip()
+    final_email_attachments = list(email_attach_paths)
+
+    AppLogger.step(
+        "Node 2: Context Creator",
+        f"Context Creator finished: {len(extraction_items)} extracted, {len(final_email_attachments)} attached to email.",
+        {
+            "extracted_length": len(final_extracted_context),
+            "email_attachments": final_email_attachments,
+            "reasoning": decision_data.get("reasoning", "")
         }
+    )
 
-    # Fetch available capabilities from database matrix
-    caps = GoogleProductCapability.objects.all()
-
-    # Check for prohibited Gmail inbox/read actions in input or tool description
-    tool_desc = (tool.description if tool else "").lower()
-    if "gmail" in tool_desc and any(forbidden in tool_desc for forbidden in ["read email", "inbox", "search email", "delete email"]):
-        err = "Security Policy Violation: Gmail inbox read/modify access is prohibited. Only outgoing email dispatch (gmail.send) is permitted."
-        AppLogger.error("Google Capability Node", err)
-        return {
-            "error": err,
-            "messages": [{"role": "assistant", "content": err}],
-        }
-
-    if state.get("is_app_execution") and is_google_active:
-        NotificationService.broadcast_step_progress(
-            user_id=state.get("user_id"),
-            tool_title=tool.title if tool else f"Tool #{tool_id}",
-            step_name="Step 2: Google Capabilities Verified",
-            details="Validated permission boundary and product compatibility (gmail.send authorized).",
-            status="completed",
-            step_index=2,
-            total_steps=4,
-        )
+    AppLogger.info("Context Creator finished", {
+        "extracted_context": final_extracted_context,
+        "email_attachments": final_email_attachments,
+        "reasoning": decision_data.get("reasoning", "")
+    })
 
     return {
-        "google_products": google_products,
-        "add_gmail_oauth_flag": add_gmail_oauth_flag,
-        "google_auth_mode": google_auth_mode,
-        "quarantined_assets_verified": False,
-        "google_capability_context": {
-            "supported_count": caps.count(),
-            "service_account_email": PLATFORM_SERVICE_ACCOUNT_EMAIL,
-        }
+        "extracted_context": final_extracted_context,
+        "email_attachments": final_email_attachments,
+        "messages": [
+            {
+                "role": "assistant",
+                "content": (
+                    f"Node 2 (Context Creator): Extracted content from {len(extraction_items)} document(s). "
+                    f"Designated {len(final_email_attachments)} attachment(s) for email. "
+                    f"Reasoning: {decision_data.get('reasoning', '')}"
+                )
+            }
+        ]
     }
 
 
 def tool_planner_node(state: AgentState) -> Dict[str, Any]:
     """
-    Node 2 (Tool Planner):
+    Node 3 (Tool Planner):
     Receives the ordered tools list from Node 1, their exact schemas & tool-specific schema mapping instructions
     from the general tools registry, and all standardized context data (deploy_tool_data, webhook_data,
-    deployer_data, tool_owner_data) with their official descriptions.
+    deployer_data, tool_owner_data, extracted_context, email_attachments) with their official descriptions.
     Instructs the High Reasoning LLM to return a structured array of tool execution plans ('execution_plans')
     matching each tool's schema in the exact same sequence.
     """
@@ -573,55 +783,75 @@ def tool_planner_node(state: AgentState) -> Dict[str, Any]:
         from tools.services.sheets_service import get_sheet_planner_context
         caller_uid = state.get("user_id") or deployer_data.get("user_id")
         deployment_id = state.get("deployment_id") or deploy_tool_data.get("deployment_id")
-        sheet_context_section = get_sheet_planner_context(
+        raw_sheet_context = get_sheet_planner_context(
             deploy_tool_data=deploy_tool_data,
             user_id=caller_uid,
             deployment_id=deployment_id,
         )
+        sheet_context_section = format_sheet_planner_context(raw_sheet_context)
+
+    extracted_context = (state.get("extracted_context") or "").strip()
+    # Apply length limit only if content is too large (over 4000 characters), otherwise keep it untouched
+    if len(extracted_context) > 4000:
+        extracted_context = extracted_context[:4000] + "\n... [Extracted text truncated due to length limit]"
+
+    email_attachments = state.get("email_attachments") or []
+
+    ocr_context_section = ""
+    if extracted_context:
+        ocr_context_section = f"\n=== Document Text ===\n{extracted_context}\n"
+
+    if email_attachments and "send_email" in selected_tools:
+        ocr_context_section += f"\nAttachments for send_email: {json.dumps(email_attachments)}\n"
 
     effective_description = tool.description
     if getattr(tool, 'tasks', None) and tool.tasks.strip():
-        effective_description += f"\n\nConfirmed Step-by-Step Execution Tasks:\n{tool.tasks.strip()}"
+        effective_description += f"\nTasks: {tool.tasks.strip()}"
+
+    # Log all 4 context data objects and OCR length via AppLogger
+    AppLogger.step(
+        "tool_planner_node",
+        f"Planner context data for '{tool.title}' (ID: {tool_id}) | OCR text length: {len(extracted_context)} chars",
+        details={
+            "ocr_content_length": len(extracted_context),
+            "deploy_tool_data": deploy_tool_data,
+            "webhook_data": webhook_data,
+            "deployer_data": deployer_data,
+            "tool_owner_data": tool_owner_data,
+        }
+    )
+
+    deploy_str = json.dumps(deploy_tool_data, default=str, indent=2)
+    webhook_str = json.dumps(webhook_data, default=str, indent=2) if webhook_data is not None else "{}"
+    deployer_str = json.dumps(deployer_data, default=str, indent=2)
+    owner_str = json.dumps(tool_owner_data, default=str, indent=2)
 
     planner_prompt = f"""You are the Master Agent Execution Planner for {company}.
-The following General Tools have been selected to fulfill this process and MUST be executed in this EXACT ORDER:
-{json.dumps(selected_tools)}
+Ordered Tools to execute: {json.dumps(selected_tools)}
 
-Below are the EXACT Schemas, supported execution modes, and schema-mapping instructions for each selected tool:
+=== Tool Schemas & Rules ===
 {tools_schemas_str}
+{sheet_context_section}
+{ocr_context_section}
 
-if we have write_sheet tool in our list to execute then read these instuction and extra data about the sheet : {sheet_context_section}
+=== Context Data ===
+Title: {tool.title}
+Instructions: {effective_description.strip()}
 
-=== Context & Available Data Definitions ===
-AI-Tool Title: {tool.title}
-AI-Tool Description / User Instructions:
-"{effective_description}"
+deploy_tool_data:
+{deploy_str}
 
-1. Deploy Tool Data (`deploy_tool_data`):
-Description: {data_descriptions.get("deploy_tool_data")}
-Value:
-{json.dumps(deploy_tool_data, default=str, indent=2)}
+webhook_data:
+{webhook_str}
 
-2. Webhook Inbound Payload Data (`webhook_data`):
-Description: {data_descriptions.get("webhook_data")}
-Value:
-{json.dumps(webhook_data, default=str, indent=2) if webhook_data is not None else "{}"}
+deployer_data:
+{deployer_str}
 
-3. Deployer User Profile (`deployer_data`):
-Description: {data_descriptions.get("deployer_data")}
-Value:
-{json.dumps(deployer_data, default=str, indent=2)}
+tool_owner_data:
+{owner_str}
 
-4. Tool Owner Profile (`tool_owner_data`):
-Description: {data_descriptions.get("tool_owner_data")}
-Value:
-{json.dumps(tool_owner_data, default=str, indent=2)}
-
-=== YOUR INSTRUCTIONS ===
-Generate a structured execution plan for each tool in {json.dumps(selected_tools)}, in the exact same sequence.
-Return an array of plan objects under 'execution_plans'. Each plan object MUST strictly follow the tool's schema and schema-mapping instructions provided above.
-
-Return ONLY a valid JSON object matching this exact structure:
+=== Output Instructions ===
+Return a valid JSON object with 'execution_plans' matching the exact tool schemas in order, plus a 'summary':
 {{
   "execution_plans": [
     {{
@@ -630,7 +860,7 @@ Return ONLY a valid JSON object matching this exact structure:
       "items": [ ... ]
     }}
   ],
-  "summary": "<Short explanation of the planned execution>"
+  "summary": "<Short execution summary>"
 }}
 """
     try:
@@ -714,92 +944,6 @@ Return ONLY a valid JSON object matching this exact structure:
                 "content": f"Node 2: Prepared {len(execution_plans)} execution plan(s) matching general tool schemas in order: {[p.get('tool') for p in execution_plans]}. HITL: {requires_hitl}.",
             }
         ],
-    }
-
-
-def google_asset_quarantine_node(state: AgentState) -> Dict[str, Any]:
-    """
-    Dedicated Node: Shared Service Account Asset Quarantine Strategy
-    Ensures assets manually shared with narainad308@gmail.com are quarantined per user profile.
-    Cross-verifies that:
-    1. Any referenced Google file/folder belongs to the caller's user_id in SharedUserAsset.
-    2. Programmatically cross-verifies access against the Drive API using the Service Account credentials block.
-    3. Blocks execution immediately if an asset is unverified or belongs to a different user.
-    """
-    if state.get("error"):
-        return {}
-
-    user_id = state.get("user_id", "")
-    execution_plans = state.get("execution_plans", [])
-    deploy_tool_data = state.get("deploy_tool_data", {})
-    webhook_data = state.get("webhook_data", {})
-    auth_mode = state.get("google_auth_mode") or deploy_tool_data.get("google_auth_mode", "none")
-
-    AppLogger.step(
-        "Asset Quarantine Node",
-        f"Scanning execution plans for shared Google assets (User: '{user_id}', auth_mode: '{auth_mode}')..."
-    )
-
-    # Collect any file/folder IDs referenced across plans and inputs
-    referenced_asset_ids = set()
-    for plan in execution_plans:
-        if plan.get("tool") == "google_action":
-            for item in plan.get("items", []):
-                kwargs = item.get("kwargs", {})
-                for key in ["fileId", "folderId", "spreadsheetId", "documentId", "formId"]:
-                    if kwargs.get(key):
-                        referenced_asset_ids.add(str(kwargs[key]).strip())
-
-    # Check deploy_tool_data and webhook_data for explicit asset IDs
-    for data_source in [deploy_tool_data, webhook_data if isinstance(webhook_data, dict) else {}]:
-        for k, v in data_source.items():
-            if any(term in k.lower() for term in ["file_id", "folder_id", "sheet_id", "doc_id", "asset_id"]) and isinstance(v, str):
-                referenced_asset_ids.add(v.strip())
-
-    if not referenced_asset_ids:
-        return {"quarantined_assets_verified": True}
-
-    # Verify each asset under quarantine rules
-    verified_assets = []
-    for asset_id in referenced_asset_ids:
-        # Check SharedUserAsset table
-        asset_record = SharedUserAsset.objects.filter(google_file_or_folder_id=asset_id).first()
-        if asset_record:
-            if asset_record.user_id != user_id:
-                err = (
-                    f"Quarantine Access Denied: Asset '{asset_id}' is registered to a different user profile. "
-                    f"Cross-user asset sharing via the platform service account is strictly quarantined."
-                )
-                AppLogger.error("Asset Quarantine Node", err)
-                return {
-                    "error": err,
-                    "messages": [{"role": "assistant", "content": err}],
-                }
-
-        # If manual delegation is used, cross-verify against Drive API
-        if auth_mode in ["manual_delegation", "service_account"]:
-            is_valid, asset, err = GoogleExecutorService.verify_and_quarantine_asset(
-                user_id=user_id,
-                google_file_or_folder_id=asset_id,
-                product_name="drive"
-            )
-            if not is_valid:
-                AppLogger.error("Asset Quarantine Node", f"Asset verification failed: {err}")
-                return {
-                    "error": err or f"Failed cross-verifying access to asset {asset_id}",
-                    "messages": [{"role": "assistant", "content": f"Quarantine verification failed: {err}"}],
-                }
-            verified_assets.append(asset_id)
-        else:
-            verified_assets.append(asset_id)
-
-    AppLogger.step(
-        "Asset Quarantine Node",
-        f"Quarantine verification successful for {len(verified_assets)} asset(s): {verified_assets}."
-    )
-
-    return {
-        "quarantined_assets_verified": True,
     }
 
 
@@ -973,6 +1117,23 @@ def tool_executor(state: AgentState) -> Dict[str, Any]:
     failed_items: List[Dict[str, Any]] = []
     total_success_count = 0
 
+    shared_context: Dict[str, Any] = {
+        "tool_title": tool_title,
+        "tool_id": tool_id,
+        "user_id": user_id,
+        "deploy_tool_data": deploy_tool_data,
+        "webhook_data": webhook_data,
+        "deployer_data": deployer_data,
+        "tool_owner_data": tool_owner_data,
+        "user_details": user_details,
+        "user_tool_data": user_tool_data,
+        "input_data": input_data,
+        "google_auth_mode": state.get("google_auth_mode") or getattr(tool, "google_auth_mode", "none"),
+        "add_gmail_oauth_flag": state.get("add_gmail_oauth_flag", False) or getattr(tool, "add_gmail_oauth_flag", False),
+        "google_products": state.get("google_products", []) or getattr(tool, "google_products", []),
+        "tool": tool,
+    }
+
     AppLogger.step(
         "Node 4: Tool Executor",
         f"Sequentially executing {len(execution_plans)} execution plan(s) for '{tool_title}'...",
@@ -1041,23 +1202,9 @@ def tool_executor(state: AgentState) -> Dict[str, Any]:
                 item_res = ToolCatalogManager.execute_tool(
                     tool_name=tool_name,
                     item=item,
-                    context={
-                        "tool_title": tool_title,
-                        "tool_id": tool_id,
-                        "user_id": user_id,
-                        "deploy_tool_data": deploy_tool_data,
-                        "webhook_data": webhook_data,
-                        "deployer_data": deployer_data,
-                        "tool_owner_data": tool_owner_data,
-                        "user_details": user_details,
-                        "user_tool_data": user_tool_data,
-                        "input_data": input_data,
-                        "google_auth_mode": state.get("google_auth_mode") or getattr(tool, "google_auth_mode", "none"),
-                        "add_gmail_oauth_flag": state.get("add_gmail_oauth_flag", False) or getattr(tool, "add_gmail_oauth_flag", False),
-                        "google_products": state.get("google_products", []) or getattr(tool, "google_products", []),
-                        "tool": tool,
-                    }
+                    context=shared_context,
                 )
+
                 plan_item_results.append({
                     "item_reference": item_ref,
                     "success": True,
@@ -1198,28 +1345,25 @@ def tool_executor(state: AgentState) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 def build_agent_graph(checkpointer: BaseCheckpointSaver):
     """
-    Compiles StateGraph with 6 distinct sequential nodes:
+    Compiles StateGraph with sequential nodes:
     1. tool_selector: selects ordered list of general tools based on AI-Tool description.
-    2. google_capability_node: verifies Google product compatibility and enforces strict permission boundaries (gmail.send only).
+    2. context_creator_node: processes input documents/files (OCR or email attachments).
     3. tool_planner: produces structured array of execution plans matching tool schemas in exact order.
-    4. google_asset_quarantine_node: cross-verifies shared asset ownership and service account access before execution.
-    5. hitl_gatekeeper: intercepts execution for human approval if required by HITL policy.
-    6. tool_executor: sequentially executes plans with per-item validation and non-blocking failure alerts.
+    4. hitl_gatekeeper: intercepts execution for human approval if required by HITL policy.
+    5. tool_executor: sequentially executes plans with per-item validation and non-blocking failure alerts.
     """
     workflow = StateGraph(AgentState)
 
     workflow.add_node("tool_selector", tool_selector_node)
-    workflow.add_node("google_capability_node", google_capability_node)
+    workflow.add_node("context_creator_node", context_creator_node)
     workflow.add_node("tool_planner", tool_planner_node)
-    workflow.add_node("google_asset_quarantine_node", google_asset_quarantine_node)
     workflow.add_node("hitl_gatekeeper", hitl_gatekeeper)
     workflow.add_node("tool_executor", tool_executor)
 
     workflow.add_edge(START, "tool_selector")
-    workflow.add_edge("tool_selector", "google_capability_node")
-    workflow.add_edge("google_capability_node", "tool_planner")
-    workflow.add_edge("tool_planner", "google_asset_quarantine_node")
-    workflow.add_edge("google_asset_quarantine_node", "hitl_gatekeeper")
+    workflow.add_edge("tool_selector", "context_creator_node")
+    workflow.add_edge("context_creator_node", "tool_planner")
+    workflow.add_edge("tool_planner", "hitl_gatekeeper")
     workflow.add_conditional_edges(
         "hitl_gatekeeper",
         should_execute,
@@ -1301,17 +1445,43 @@ class GraphEngine:
             webhook_data = (input_data or {}).get("webhook_data") or (input_data or {}).get("webhook_payload") or {}
 
         # 4. deployer_data
+        eff_user_id = user_id or "default_user"
         if deployer_data is None:
             deployer_data = (input_data or {}).get("deployer_data") or (input_data or {}).get("user_details") or {
-                "user_id": user_id or "default_user",
+                "user_id": eff_user_id,
                 "name": (input_data or {}).get("name") or (input_data or {}).get("user_name") or "",
                 "email": (input_data or {}).get("user_email") or (input_data or {}).get("email") or (deploy_tool_data or {}).get("personal_email") or "",
                 "phone": (input_data or {}).get("phone") or "",
             }
 
+        eff_user_id = user_id or deployer_data.get("user_id") or "default_user"
+        if not deployer_data.get("email") and eff_user_id and eff_user_id != "default_user":
+            try:
+                from tools.services.user_service import UserService
+                deployer_data["email"] = UserService.get_user_email(eff_user_id)
+            except Exception:
+                pass
+
         user_details = deployer_data
         user_tool_data = deploy_tool_data
-        eff_user_id = user_id or deployer_data.get("user_id") or "default_user"
+
+        # Resolve input documents if present
+        documents = (
+            (input_data or {}).get("documents")
+            or (webhook_data or {}).get("documents")
+            or (deploy_tool_data or {}).get("documents")
+            or {}
+        )
+
+        if isinstance(input_data, dict) and documents and "documents" not in input_data:
+            input_data["documents"] = documents
+
+
+        AppLogger.info("Checking for documents",{
+            "documents": documents,
+            "user_id": eff_user_id,
+            "tool_id": tool_id,
+        })
 
         initial_state: AgentState = {
             "messages": [{"role": "user", "content": f"Run tool {tool_id}"}],
@@ -1343,6 +1513,9 @@ class GraphEngine:
             "quarantined_assets_verified": False,
             "google_capability_context": None,
             "is_app_execution": is_app_execution,
+            "documents": documents,
+            "extracted_context": "",
+            "email_attachments": [],
         }
 
         if is_app_execution:

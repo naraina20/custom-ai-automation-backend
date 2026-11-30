@@ -44,6 +44,14 @@ ADMIN_PLATFORM_RULES = {
     "api_calls": (
         "Outbound APIs: Supports making REST API calls (GET, POST, PUT, PATCH, DELETE) to external endpoints or webhooks."
     ),
+    "image_processing_ocr": (
+        "Image Input & OCR Extraction: If the tool processes images, receipts, invoices, screenshots, or documents via photo/scan, "
+        "the tool accepts image file inputs (PNG, JPG, JPEG, WEBP, BMP). The execution workflow MUST: "
+        "1) Receive the uploaded image file, execute optical character recognition (OCR) to extract all text, numbers, line items, and tabular data, "
+        "and immediately delete/clean up the image file from the server upon extraction. "
+        "2) Provide the extracted image content to downstream action tools (e.g. generating email body with the extracted details, "
+        "appending extracted rows to Google Sheets, or forwarding via API)."
+    ),
 }
 
 

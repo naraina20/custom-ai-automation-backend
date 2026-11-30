@@ -28,8 +28,16 @@ class ClerkUser:
 
     @property
     def email(self):
-        # Clerk JWT might contain primary_email_address or email
-        return self.claims.get('email') or self.claims.get('primary_email_address') or ''
+        # 1. Clerk JWT claims might contain primary_email_address or email
+        token_email = self.claims.get('email') or self.claims.get('primary_email_address') or ''
+        if token_email:
+            return token_email
+        # 2. Try UserOAuthToken.account_email then Clerk API
+        try:
+            from tools.services.user_service import UserService
+            return UserService.get_user_email(self.user_id)
+        except Exception:
+            return ''
 
 
 # Module-level JWKS client cache: dict of issuer_url -> PyJWKClient

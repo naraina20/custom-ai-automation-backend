@@ -5,6 +5,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple, Union
 import requests
 from django.conf import settings
+from tools.services.app_logger import AppLogger
 
 logger = logging.getLogger(__name__)
 
@@ -204,6 +205,29 @@ class LLMRouter:
         if api_key:
             api_key = api_key.strip()
         return provider, api_key
+
+    @classmethod
+    def calculate_messages_stats(cls, messages: List[Dict[str, str]]) -> Dict[str, Any]:
+        """Calculates input characters, words, and estimated token count for LLM input data."""
+        total_chars = 0
+        total_words = 0
+        for m in messages:
+            content = m.get("content", "")
+            if isinstance(content, str):
+                total_chars += len(content)
+                total_words += len(content.split())
+            elif isinstance(content, (dict, list)):
+                s = json.dumps(content)
+                total_chars += len(s)
+                total_words += len(s.split())
+        # Rule of thumb for English/code/JSON: ~3.8-4 characters per token
+        est_tokens = max(1, int(total_chars / 3.8))
+        return {
+            "estimated_tokens": est_tokens,
+            "total_chars": total_chars,
+            "total_words": total_words,
+            "messages_count": len(messages),
+        }
 
     @staticmethod
     def _attempt_json_repair(candidate: str) -> Optional[Dict[str, Any]]:
@@ -569,7 +593,20 @@ class LLMRouter:
             last_groq_error = None
             for model_name in active_models:
                 try:
-                    logger.info("Attempting Groq generation with model: %s (json_mode=%s)", model_name, json_mode)
+                    stats = cls.calculate_messages_stats(messages)
+                    AppLogger.step(
+                        "LLMRouter",
+                        f"[Groq Input Token Count] Model: {model_name} | Est Tokens: ~{stats['estimated_tokens']:,} | Chars: {stats['total_chars']:,} | Words: {stats['total_words']:,} (json_mode={json_mode})"
+                    )
+                    logger.info(
+                        "[Groq Input Token Count] Model: %s | Est Tokens: ~%s | Chars: %s | Words: %s | Messages: %s (json_mode=%s)",
+                        model_name,
+                        f"{stats['estimated_tokens']:,}",
+                        f"{stats['total_chars']:,}",
+                        f"{stats['total_words']:,}",
+                        stats['messages_count'],
+                        json_mode,
+                    )
                     create_params = {
                         "model": model_name,
                         "messages": messages,
@@ -687,6 +724,22 @@ class LLMRouter:
           - 'lite': High speed, lightweight inference (schema generation, prompt enhancement)
           - 'reasoning': High reasoning, multi-step orchestration (agent execution, tool dispatch)
         """
+        # Log input message statistics & estimated tokens before calling LLM
+        stats = cls.calculate_messages_stats(messages)
+        AppLogger.step(
+            "LLMRouter",
+            f"[LLM Route Start] Input Tokens: ~{stats['estimated_tokens']:,} | Chars: {stats['total_chars']:,} | Words: {stats['total_words']:,} | Messages: {stats['messages_count']} (Tier: {tier}, Requested Provider: {requested_provider or 'auto'})"
+        )
+        logger.info(
+            "[LLM Route Start] Input Tokens: ~%s | Chars: %s | Words: %s | Messages: %s | Tier: %s | Requested Provider: %s",
+            f"{stats['estimated_tokens']:,}",
+            f"{stats['total_chars']:,}",
+            f"{stats['total_words']:,}",
+            stats['messages_count'],
+            tier,
+            requested_provider or 'auto',
+        )
+
         provider_attempts = []
         if requested_provider in cls.SUPPORTED_PROVIDERS:
             provider_attempts.append(requested_provider)

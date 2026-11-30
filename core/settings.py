@@ -12,9 +12,15 @@ from decouple import config, Csv
 BASE_DIR = Path(__file__).resolve().parent.parent
 
 # Security and Debug
-SECRET_KEY = config('SECRET_KEY', default='nexus-ai-super-secret-gateway-key-34b8aee8-2026-production')
+SECRET_KEY = config('SECRET_KEY', default='customaitools-ai-super-secret-gateway-key-34b8aee8-2026-production')
 DEBUG = config('DEBUG', default=True, cast=bool)
-ALLOWED_HOSTS = config('ALLOWED_HOSTS', default='*,localhost,127.0.0.1', cast=Csv())
+ALLOWED_HOSTS = ['*'] if DEBUG else ['api.customaitools.bodhixtech.in']
+CSRF_TRUSTED_ORIGINS = (
+    ['http://localhost:3000', 'http://127.0.0.1:8000'] if DEBUG
+    else ['https://api.customaitools.bodhixtech.in']
+)
+SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+USE_X_FORWARDED_HOST = True
 
 # Application definition - Daphne must be listed first before staticfiles
 INSTALLED_APPS = [
@@ -106,8 +112,8 @@ if DATABASE_URL.startswith(('postgres://', 'postgresql://')):
     else:
         DISABLE_SERVER_SIDE_CURSORS = False
 
-    # If it is a remote database (e.g. Supabase, RDS) or local port is open, use PostgreSQL
-    if is_remote or _check_socket(pg_host, pg_port):
+    # If PostgreSQL host & port are reachable, use PostgreSQL; otherwise fallback to local SQLite
+    if _check_socket(pg_host, pg_port):
         DATABASES = {
             'default': {
                 'ENGINE': 'django.db.backends.postgresql',
@@ -185,6 +191,12 @@ USE_TZ = True
 STATIC_URL = 'static/'
 STATIC_ROOT = BASE_DIR / 'staticfiles'
 
+# Media files (User uploads, OCR temporary images, Generated PDFs)
+MEDIA_URL = '/media/'
+MEDIA_ROOT = BASE_DIR / 'media'
+TEMP_TOOL_IMAGES_DIR = MEDIA_ROOT / 'temp_tool_images'
+TEMP_TOOL_IMAGES_DIR.mkdir(parents=True, exist_ok=True)
+
 # Default primary key field type
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
@@ -217,16 +229,38 @@ GOOGLE_DEVELOPER_KEY = config('GOOGLE_DEVELOPER_KEY', default=config('GEMINI_API
 
 
 
-# Brand & Email Configuration
+# Brand & Custom Brevo SMTP Configuration
 COMPANY_NAME = config('COMPANY_NAME', default="BodhixTech")
-COMPANY_SUPPORT_EMAIL = config('COMPANY_SUPPORT_EMAIL', default="support@bodhixtech.local")
+
+# Brevo SMTP Configuration (Primary Provider)
+BRAVO_HOST = config('BRAVO_HOST', default='smtp-relay.brevo.com')
+BRAVO_PORT = config('BRAVO_PORT', default=587, cast=int)
+BRAVO_USER = config('BRAVO_USER', default='')
+BRAVO_PASS = config('BRAVO_PASS', default='')
+
+# Contextual Sender Addresses for Brevo
+BRAVO_HELLO_EMAIL = config('BRAVO_HELLO_EMAIL', default='hello.cutomaitools@bodhixtech.in')
+BRAVO_SUPPORT_EMAIL = config('BRAVO_SUPPORT_EMAIL', default='support.cutomaitools@bodhixtech.in')
+BRAVO_INFO_EMAIL = config('BRAVO_INFO_EMAIL', default='info.cutomaitools@bodhixtech.in')
+
+COMPANY_SUPPORT_EMAIL = config('COMPANY_SUPPORT_EMAIL', default=BRAVO_SUPPORT_EMAIL)
+
+# Set Brevo as PRIMARY SMTP backend whenever credentials exist in .env
 EMAIL_BACKEND = config('EMAIL_BACKEND', default='django.core.mail.backends.smtp.EmailBackend')
-EMAIL_HOST = config('EMAIL_HOST', default='smtp.gmail.com')
-EMAIL_PORT = config('EMAIL_PORT', default=587, cast=int)
-EMAIL_USE_TLS = config('EMAIL_USE_TLS', default=True, cast=bool)
-EMAIL_HOST_USER = config('EMAIL_HOST_USER', default='')
-EMAIL_HOST_PASSWORD = config('EMAIL_HOST_PASSWORD', default='')
-DEFAULT_FROM_EMAIL = config('DEFAULT_FROM_EMAIL', default='BodhixTech <support@bodhixtech.local>')
+if BRAVO_HOST and BRAVO_USER and BRAVO_PASS:
+    EMAIL_HOST = config('EMAIL_HOST', default=BRAVO_HOST)
+    EMAIL_PORT = config('EMAIL_PORT', default=BRAVO_PORT, cast=int)
+    EMAIL_USE_TLS = config('EMAIL_USE_TLS', default=True, cast=bool)
+    EMAIL_HOST_USER = config('EMAIL_HOST_USER', default=BRAVO_USER)
+    EMAIL_HOST_PASSWORD = config('EMAIL_HOST_PASSWORD', default=BRAVO_PASS)
+    DEFAULT_FROM_EMAIL = config('DEFAULT_FROM_EMAIL', default=f"{COMPANY_NAME} <{BRAVO_INFO_EMAIL}>")
+else:
+    EMAIL_HOST = config('EMAIL_HOST', default='smtp.gmail.com')
+    EMAIL_PORT = config('EMAIL_PORT', default=587, cast=int)
+    EMAIL_USE_TLS = config('EMAIL_USE_TLS', default=True, cast=bool)
+    EMAIL_HOST_USER = config('EMAIL_HOST_USER', default='')
+    EMAIL_HOST_PASSWORD = config('EMAIL_HOST_PASSWORD', default='')
+    DEFAULT_FROM_EMAIL = config('DEFAULT_FROM_EMAIL', default=f"{COMPANY_NAME} <{BRAVO_SUPPORT_EMAIL}>")
 
 # Default LLM Providers & Keys
 GEMINI_API_KEY = config('GEMINI_API_KEY', default='')
