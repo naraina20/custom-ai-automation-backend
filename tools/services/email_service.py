@@ -134,7 +134,7 @@ class EmailService:
                     else:
                         logger.warning("Attachment file does not exist: %s", file_path)
 
-            msg.send(fail_silently=fail_silently)
+            msg.send()
             logger.info("Email delivered successfully to %s from %s (Subject: '%s')", recipients, eff_from_email, subject)
             AppLogger.debug("EmailService", f"SUCCESS! Email delivered to {recipients} from {eff_from_email}")
 
