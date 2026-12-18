@@ -1,11 +1,8 @@
-import logging
 import re
 from typing import Any, Dict, List, Optional, Union
 from django.conf import settings
 from django.core.mail import EmailMultiAlternatives, get_connection
-from tools.services.app_logger import AppLogger
-
-logger = logging.getLogger(__name__)
+from core.logger import app_logger
 
 
 class EmailService:
@@ -19,36 +16,33 @@ class EmailService:
     """
 
     @classmethod
-    def get_sender_for_context(cls, context: str = "info") -> str:
-        """
-        Returns the appropriate sender address formatted as 'Company Name <email>'
-        based on the functional context of the message.
-        """
-        company = getattr(settings, 'COMPANY_NAME', 'BodhixTech')
-        ctx = str(context).lower().strip()
-
-        hello_email = getattr(settings, 'BRAVO_HELLO_EMAIL', 'hello.cutomaitools@bodhixtech.in')
-        support_email = getattr(settings, 'BRAVO_SUPPORT_EMAIL', 'support.cutomaitools@bodhixtech.in')
-        info_email = getattr(settings, 'BRAVO_INFO_EMAIL', 'info.cutomaitools@bodhixtech.in')
-
-        if any(kw in ctx for kw in ['welcome', 'hello', 'onboarding', 'signup', 'greeting', 'invitation']):
-            return f"{company} <{hello_email}>"
-        elif any(kw in ctx for kw in ['support', 'error', 'alert', 'failure', 'hitl', 'authorization', 'warning', 'reauth']):
-            return f"{company} Support <{support_email}>"
-        else:
-            return f"{company} Info <{info_email}>"
+    def get_available_senders(cls) -> Dict[str, str]:
+        """Return configured outbound sender email addresses keyed by role."""
+        return {
+            "hello": getattr(settings, 'BRAVO_HELLO_EMAIL', 'hello.cutomaitools@bodhixtech.in'),
+            "support": getattr(settings, 'BRAVO_SUPPORT_EMAIL', 'support.cutomaitools@bodhixtech.in'),
+            "info": getattr(settings, 'BRAVO_INFO_EMAIL', 'info.cutomaitools@bodhixtech.in'),
+        }
 
     @classmethod
-    def detect_context(cls, subject: str = "", body: str = "") -> str:
-        """
-        Heuristically determines email context ('welcome', 'support', 'info') from subject and body text.
-        """
-        text = f"{subject} {body}".lower()
-        if any(kw in text for kw in ['welcome', 'getting started', 'hello', 'onboarding', 'account created', 'new member']):
-            return 'welcome'
-        if any(kw in text for kw in ['error', 'failed', 'failure', 'alert', 'action authorization', 'approval required', 're-authentication', 'warning', 'exception']):
-            return 'support'
-        return 'info'
+    def get_sender_ids_payload(cls) -> Dict[str, Any]:
+        """Return sender IDs and context guidance for GraphEngine state and LLM planner."""
+        senders = cls.get_available_senders()
+        return {
+            "hello_email": {
+                "email": senders["hello"],
+                "use_for": "Welcome, onboarding, greetings, invitations",
+            },
+            "support_email": {
+                "email": senders["support"],
+                "use_for": "Support, alerts, errors, troubleshooting, action required",
+            },
+            "info_email": {
+                "email": senders["info"],
+                "use_for": "Updates, summaries, reports, general informational notices (default)",
+            },
+            "default_sender": senders["info"],
+        }
 
     @classmethod
     def get_smtp_connection(cls, fail_silently: bool = False):
@@ -73,7 +67,8 @@ class EmailService:
                 timeout=15,
             )
         except Exception as exc:
-            logger.warning("Could not construct Brevo SMTP connection: %s. Using default connection.", exc)
+            app_logger.blueError("Could not construct Brevo SMTP connection; using default connection")
+            app_logger.redError("Brevo SMTP connection setup error", exc=exc)
             return get_connection(fail_silently=fail_silently)
 
     @classmethod
@@ -101,13 +96,27 @@ class EmailService:
         if not recipients:
             raise ValueError("Recipient email list cannot be empty.")
 
-        # Determine functional context and sender
-        eff_context = context or cls.detect_context(subject, message)
-        eff_from_email = from_email or cls.get_sender_for_context(eff_context)
+        senders = cls.get_available_senders()
+        company = getattr(settings, 'COMPANY_NAME', 'BodhixTech')
+        sender_by_context = {
+            "welcome": f"{company} <{senders['hello']}>",
+            "hello": f"{company} <{senders['hello']}>",
+            "support": f"{company} Support <{senders['support']}>",
+            "info": f"{company} Info <{senders['info']}>",
+        }
+        eff_context = context or "info"
+        eff_from_email = (
+            (from_email or "").strip()
+            or (sender_by_context.get(str(context).lower().strip()) if context else None)
+            or f"{company} Info <{senders['info']}>"
+        )
 
-        AppLogger.debug(
-            "EmailService",
-            f"Dispatching email via Brevo SMTP [Context: '{eff_context}'] from '{eff_from_email}' to {recipients} | Subject: '{subject}'"
+        app_logger.blueInfo("Dispatching email via Brevo SMTP (Context: '%s')", eff_context)
+        app_logger.redInfo(
+            "SMTP dispatch from '%s' to %s | Subject: '%s'",
+            eff_from_email,
+            recipients,
+            subject,
         )
 
         connection = cls.get_smtp_connection(fail_silently=fail_silently)
@@ -132,11 +141,12 @@ class EmailService:
                     if file_path and os.path.exists(file_path):
                         msg.attach_file(file_path)
                     else:
-                        logger.warning("Attachment file does not exist: %s", file_path)
+                        app_logger.blueError("Email attachment file not found")
+                        app_logger.redInfo("Missing email attachment file path: %s", file_path)
 
             msg.send()
-            logger.info("Email delivered successfully to %s from %s (Subject: '%s')", recipients, eff_from_email, subject)
-            AppLogger.debug("EmailService", f"SUCCESS! Email delivered to {recipients} from {eff_from_email}")
+            app_logger.blueInfo("Email delivered successfully via Brevo SMTP")
+            app_logger.redInfo("Email delivered to %s from %s (Subject: '%s')", recipients, eff_from_email, subject)
 
             return {
                 "status": "success",
@@ -147,8 +157,8 @@ class EmailService:
             }
 
         except Exception as exc:
-            logger.error("Brevo SMTP email dispatch failed: %s", exc, exc_info=True)
-            AppLogger.error("EmailService", f"Failed to deliver email to {recipients}: {exc}", exc=exc)
+            app_logger.blueError("Brevo SMTP email dispatch failed: %s", exc)
+            app_logger.redError("Failed to deliver email to %s", recipients, exc=exc)
             if not fail_silently:
                 raise
             return {

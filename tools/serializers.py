@@ -69,10 +69,25 @@ class SharedUserAssetSerializer(serializers.ModelSerializer):
         read_only_fields = ['id', 'service_account_email', 'verified_at', 'last_error', 'created_at', 'updated_at']
 
 
+class SharedUserAssetDisplaySerializer(serializers.ModelSerializer):
+    """Minimal display-only fields for SharedUserAsset shown on deployment cards."""
+    class Meta:
+        from .models import SharedUserAsset
+        model = SharedUserAsset
+        fields = [
+            'id',
+            'google_file_or_folder_id',
+            'asset_name',
+            'mime_type',
+            'product_name',
+        ]
+
+
 class UserToolDeploymentSerializer(serializers.ModelSerializer):
     webhook_url = serializers.SerializerMethodField(read_only=True)
     tool_title = serializers.CharField(source='tool.title', read_only=True)
     tool_slug = serializers.CharField(source='tool.slug', read_only=True)
+    shared_assets = serializers.SerializerMethodField(read_only=True)
 
     class Meta:
         model = UserToolDeployment
@@ -86,14 +101,17 @@ class UserToolDeploymentSerializer(serializers.ModelSerializer):
             'webhook_url',
             'config_data',
             'requires_hitl',
+            'notify_on_completion',
             'email_service',
+            'drive_file_mode',
             'google_email',
             'google_app_password',
+            'shared_assets',
             'is_active',
             'created_at',
             'updated_at',
         ]
-        read_only_fields = ['id', 'user_webhook_secret', 'webhook_url', 'created_at', 'updated_at']
+        read_only_fields = ['id', 'user_webhook_secret', 'webhook_url', 'shared_assets', 'created_at', 'updated_at']
 
     def get_webhook_url(self, obj) -> str:
         request = self.context.get('request')
@@ -101,6 +119,19 @@ class UserToolDeploymentSerializer(serializers.ModelSerializer):
         if request:
             return request.build_absolute_uri(relative_url)
         return relative_url
+
+    def get_shared_assets(self, obj) -> list:
+        assets = getattr(obj, 'active_shared_assets', None)
+        if assets is None:
+            assets = obj.shared_assets.filter(is_active=True).only(
+                'id',
+                'deployment_id',
+                'google_file_or_folder_id',
+                'asset_name',
+                'mime_type',
+                'product_name',
+            )
+        return SharedUserAssetDisplaySerializer(assets, many=True).data
 
 
 class CustomToolSerializer(serializers.ModelSerializer):
@@ -118,9 +149,7 @@ class CustomToolSerializer(serializers.ModelSerializer):
             'is_public',
             'requires_oauth',
             'oauth_provider',
-            'add_gmail_oauth_flag',
             'google_products',
-            'google_auth_mode',
             'form_schema',
             'api_config',
             'webhook_secret',
@@ -162,9 +191,7 @@ class CustomToolPublicSerializer(serializers.ModelSerializer):
             'is_public',
             'requires_oauth',
             'oauth_provider',
-            'add_gmail_oauth_flag',
             'google_products',
-            'google_auth_mode',
             'form_schema',
             'created_at',
         ]

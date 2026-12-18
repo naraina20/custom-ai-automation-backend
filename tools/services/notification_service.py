@@ -1,5 +1,4 @@
 import json
-import logging
 from typing import Any, Dict, Optional
 from asgiref.sync import async_to_sync
 from channels.layers import get_channel_layer
@@ -7,9 +6,8 @@ from django.conf import settings
 from django.core.mail import send_mail
 from django.template.loader import render_to_string
 from django.utils import timezone
+from core.logger import app_logger
 from tools.services.email_service import EmailService
-
-logger = logging.getLogger(__name__)
 
 
 class NotificationService:
@@ -41,7 +39,8 @@ class NotificationService:
             except Exception:
                 pass
         except Exception as exc:
-            logger.warning("Failed to dispatch WebSocket to user %s: %s", user_id, exc)
+            app_logger.blueError("Failed to dispatch WebSocket notification: %s", exc)
+            app_logger.redError("WebSocket dispatch failed for user %s", user_id, exc=exc)
 
     @staticmethod
     def sanitize_error_detail(err: Optional[str], max_len: int = 150) -> str:
@@ -142,9 +141,11 @@ class NotificationService:
                 context="support",
                 fail_silently=True,
             )
-            logger.info("HITL email dispatched to %s for thread %s", target_email, thread_id)
+            app_logger.blueInfo("HITL email dispatched")
+            app_logger.redInfo("HITL email dispatched to %s for thread %s", target_email, thread_id)
         except Exception as exc:
-            logger.warning("Failed to dispatch HITL email: %s", str(exc))
+            app_logger.blueError("Failed to dispatch HITL email: %s", str(exc))
+            app_logger.redError("HITL email dispatch trace", exc=exc)
 
     @classmethod
     def send_webhook_auth_failure_email(
@@ -195,9 +196,11 @@ class NotificationService:
                 context="support",
                 fail_silently=True,
             )
-            logger.info("Webhook OAuth failure alert sent to %s for job %s", target_email, job_id)
+            app_logger.blueInfo("Webhook OAuth failure alert sent for job %s", job_id)
+            app_logger.redInfo("Webhook OAuth failure alert sent to %s for job %s", target_email, job_id)
         except Exception as exc:
-            logger.warning("Failed to send webhook failure alert email: %s", str(exc))
+            app_logger.blueError("Failed to send webhook failure alert email: %s", str(exc))
+            app_logger.redError("Webhook failure alert email trace", exc=exc)
 
     @classmethod
     def broadcast_tool_execution_failure_alert(
@@ -235,9 +238,11 @@ class NotificationService:
                         "payload": payload,
                     }
                 )
-                logger.info("Failure alert WebSocket delivered to user_%s for '%s'", user_id, tool_title)
+                app_logger.blueInfo("Failure alert WebSocket delivered for '%s'", tool_title)
+                app_logger.redInfo("Failure alert WebSocket delivered to user_%s for '%s'", user_id, tool_title)
         except Exception as ws_err:
-            logger.warning("Failed to dispatch execution failure WebSocket: %s", str(ws_err))
+            app_logger.blueError("Failed to dispatch execution failure WebSocket: %s", str(ws_err))
+            app_logger.redError("Execution failure WebSocket trace", exc=ws_err)
 
         # 2. Email alert to user's personal email
         try:
@@ -266,9 +271,11 @@ class NotificationService:
                 context="support",
                 fail_silently=True,
             )
-            logger.info("Tool failure alert email dispatched to %s for tool '%s'", target_email, tool_title)
+            app_logger.blueInfo("Tool failure alert email dispatched for tool '%s'", tool_title)
+            app_logger.redInfo("Tool failure alert email dispatched to %s for tool '%s'", target_email, tool_title)
         except Exception as mail_err:
-            logger.warning("Failed to dispatch tool failure alert email: %s", str(mail_err))
+            app_logger.blueError("Failed to dispatch tool failure alert email: %s", str(mail_err))
+            app_logger.redError("Tool failure alert email trace", exc=mail_err)
 
     @classmethod
     def broadcast_webhook_completion(
@@ -280,6 +287,7 @@ class NotificationService:
         result: Optional[Dict[str, Any]] = None,
         error_message: Optional[str] = None,
         user_email: Optional[str] = None,
+        send_completion_email: bool = False,
     ) -> None:
         """
         Dispatches real-time WebSocket notification and optional email when an asynchronous
@@ -304,8 +312,28 @@ class NotificationService:
         }
         cls._send_user_ws(user_id=user_id, message_type="webhook.notification", payload=payload)
 
-        # 2. Email alert if execution failed
-        if status == "failed" and error_message and target_email:
+        # 2. Email notification on completion (when enabled on deployment/run) or failure
+        if status == "completed" and send_completion_email and target_email:
+            try:
+                plain_message = (
+                    f"Task Completed for '{tool_title}'\n\n"
+                    f"Status: Completed\n"
+                    f"Summary: {clean_sum}\n\n"
+                    f"— {company_name}"
+                )
+                EmailService.send_email(
+                    subject=f"[{company_name}] Task Completed: {tool_title}",
+                    message=plain_message,
+                    recipient_list=[target_email],
+                    context="info",
+                    fail_silently=True,
+                )
+                app_logger.blueInfo("Completion email sent for tool '%s'", tool_title)
+                app_logger.redInfo("Completion email sent to %s for tool '%s'", target_email, tool_title)
+            except Exception as mail_err:
+                app_logger.blueError("Failed to dispatch completion email: %s", str(mail_err))
+                app_logger.redError("Completion email dispatch trace", exc=mail_err)
+        elif status == "failed" and error_message and target_email:
             try:
                 plain_message = (
                     f"Webhook Processing Alert for '{tool_title}'\n\n"
@@ -320,9 +348,11 @@ class NotificationService:
                     context="info",
                     fail_silently=True,
                 )
-                logger.info("Webhook failure email alert sent to %s for tool '%s'", target_email, tool_title)
+                app_logger.blueInfo("Webhook failure email alert sent for tool '%s'", tool_title)
+                app_logger.redInfo("Webhook failure email alert sent to %s for tool '%s'", target_email, tool_title)
             except Exception as mail_err:
-                logger.warning("Failed to dispatch webhook failure email alert: %s", str(mail_err))
+                app_logger.blueError("Failed to dispatch webhook failure email alert: %s", str(mail_err))
+                app_logger.redError("Webhook failure email alert trace", exc=mail_err)
 
     @classmethod
     def send_welcome_email(
@@ -352,9 +382,11 @@ class NotificationService:
                 context="welcome",
                 fail_silently=True,
             )
-            logger.info("Welcome email sent to %s via hello email sender", user_email)
+            app_logger.blueInfo("Welcome email sent via hello email sender")
+            app_logger.redInfo("Welcome email sent to %s via hello email sender", user_email)
         except Exception as exc:
-            logger.warning("Failed to send welcome email to %s: %s", user_email, exc)
+            app_logger.blueError("Failed to send welcome email: %s", exc)
+            app_logger.redError("Welcome email failed for %s", user_email, exc=exc)
 
     @classmethod
     def broadcast_step_progress(
@@ -386,5 +418,6 @@ class NotificationService:
             "timestamp": timezone.now().isoformat(),
         }
         cls._send_user_ws(user_id=user_id, message_type="step.notification", payload=payload)
-        logger.info("Step progress WebSocket broadcast to user_%s: [%s] %s", user_id, step_name, details)
+        app_logger.blueInfo("Step progress WebSocket broadcast: [%s] (%s)", step_name, status)
+        app_logger.redInfo("Step progress WebSocket broadcast to user_%s: [%s] %s", user_id, step_name, details)
 

@@ -1,4 +1,3 @@
-import logging
 import uuid
 from rest_framework import status
 from rest_framework.views import APIView
@@ -7,14 +6,15 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.parsers import JSONParser, FormParser, MultiPartParser
 from rest_framework import serializers
 
+from core.logger import app_logger
 from .models import CustomTool, WebhookEventJob, UserToolDeployment
+from .views_webhooks import get_active_shared_assets_for_deployment
 from .services.graph_engine import GraphEngine
-from .services.app_logger import AppLogger
 from .services.webhook_queue import WebhookQueue
 from .services.user_service import UserService
 from .services.image_service import FileUploadService, ImageUploadService
-
-logger = logging.getLogger(__name__)
+from .services.email_service import EmailService
+from .services.notification_service import NotificationService
 
 
 class AgentRunSerializer(serializers.Serializer):
@@ -127,7 +127,8 @@ class AgentRunView(APIView):
             else:
                 job_id = None
 
-            AppLogger.step("AgentRunView", f"Enqueuing HITL decision '{decision}' for thread {thread_id} (Job #{job_id}) with feedback: {bool(feedback)}")
+            app_logger.blueInfo("AgentRunView enqueuing HITL decision '%s' for Job #%s", decision, job_id)
+            app_logger.redInfo("AgentRunView HITL thread=%s feedback=%s", thread_id, bool(feedback))
 
             if job_id:
                 WebhookQueue.enqueue_resume_hitl(
@@ -218,8 +219,18 @@ class AgentRunView(APIView):
         deploy_tool_data = dict(deploy_tool_data or {})
         if deployment:
             deploy_tool_data["requires_hitl"] = deployment.requires_hitl
+            deploy_tool_data.setdefault("notify_on_completion", deployment.notify_on_completion)
+            deploy_tool_data.setdefault("email_service", deployment.email_service)
+            deploy_tool_data.setdefault("google_email", deployment.google_email)
+            deploy_tool_data.setdefault("google_app_password", deployment.google_app_password)
+            deploy_tool_data.setdefault("drive_file_mode", deployment.drive_file_mode)
+            deploy_tool_data["shared_user_assets"] = get_active_shared_assets_for_deployment(deployment)
         else:
             deploy_tool_data.setdefault("requires_hitl", False)
+            deploy_tool_data.setdefault("notify_on_completion", False)
+            deploy_tool_data.setdefault("drive_file_mode", None)
+            deploy_tool_data.setdefault("shared_user_assets", [])
+        deploy_tool_data.setdefault("email_sender_ids", EmailService.get_sender_ids_payload())
 
         # 3. webhook_data (for app runs, input_data is the runtime trigger payload)
         raw_webhook_data = serializer.validated_data.get('webhook_data')
@@ -246,6 +257,8 @@ class AgentRunView(APIView):
             deployer_email = (
                 input_data.get("email")
                 or input_data.get("user_email")
+                or (deploy_tool_data or {}).get("google_email")
+                or (deployment.google_email if deployment else "")
                 or (deploy_tool_data or {}).get("personal_email")
                 or (deploy_tool_data or {}).get("user_email")
                 or deployer_profile.get("email", "")
@@ -257,18 +270,14 @@ class AgentRunView(APIView):
                 "phone": input_data.get("phone") or input_data.get("phone_number") or deployer_profile.get("phone", ""),
             }
 
-        AppLogger.step(
-            "AgentRunView",
-            f"Initiating agent run for '{tool.title}' (ID: {tool_id}) by user '{deployer_data.get('user_id')}' (sync: {run_sync})",
-            {
-                "tool_id": tool_id,
-                "user_id": user_id,
-                "thread_id": thread_id,
-                "deploy_tool_data_keys": list(deploy_tool_data.keys()),
-            }
+        app_logger.blueInfo("AgentRunView initiating run for '%s' (Tool #%s, sync=%s)", tool.title, tool_id, run_sync)
+        app_logger.redInfo(
+            "AgentRunView context user=%s thread=%s deploy_keys=%s",
+            deployer_data.get('user_id'),
+            thread_id,
+            list(deploy_tool_data.keys()),
+            details=input_data,
         )
-
-        print("Documents at views agent ===> ", input_data)
 
         if run_sync:
             try:
@@ -283,9 +292,20 @@ class AgentRunView(APIView):
                     tool_owner_data=tool_owner_data,
                     is_app_execution=True,
                 )
+                if result.get("status") == "completed" and deploy_tool_data.get("notify_on_completion"):
+                    NotificationService.broadcast_webhook_completion(
+                        user_id=user_id,
+                        tool_title=tool.title,
+                        status='completed',
+                        summary=(result.get('result') or {}).get('summary', f"Workflow execution completed for '{tool.title}'."),
+                        result=result.get('result'),
+                        user_email=deployer_data.get('email'),
+                        send_completion_email=True,
+                    )
                 return Response(result, status=status.HTTP_200_OK)
             except Exception as exc:
-                AppLogger.error("AgentRunView", f"Agent execution run failed on tool '{tool.title}': {exc}", exc=exc)
+                app_logger.blueError("Agent execution run failed on tool '%s': %s", tool.title, exc)
+                app_logger.redError("Agent execution run failed on tool '%s'", tool.title, exc=exc)
                 return Response(
                     {"error": f"Failed to execute agent: {str(exc)}"},
                     status=status.HTTP_500_INTERNAL_SERVER_ERROR
@@ -333,7 +353,8 @@ class AgentDecisionView(APIView):
         decision = serializer.validated_data['decision']
         feedback = serializer.validated_data.get('feedback', '')
 
-        AppLogger.step("AgentDecisionView", f"Processing HITL decision '{decision}' for thread {thread_id} with feedback: {bool(feedback)}")
+        app_logger.blueInfo("AgentDecisionView processing HITL decision '%s'", decision)
+        app_logger.redInfo("AgentDecisionView thread=%s feedback=%s", thread_id, bool(feedback))
 
         try:
             # Locate or create WebhookEventJob for background tracking
@@ -380,9 +401,20 @@ class AgentDecisionView(APIView):
                 )
             else:
                 result = GraphEngine.resume_flow(thread_id=thread_id, decision=decision, feedback=feedback)
+                if result.get("status") == "completed" and deploy_tool_data.get("notify_on_completion"):
+                    NotificationService.broadcast_webhook_completion(
+                        user_id=user_id,
+                        tool_title=tool.title,
+                        status='completed',
+                        summary=(result.get('result') or {}).get('summary', f"Workflow execution completed for '{tool.title}'."),
+                        result=result.get('result'),
+                        user_email=deployer_data.get('email'),
+                        send_completion_email=True,
+                    )
                 return Response(result, status=status.HTTP_200_OK)
         except Exception as exc:
-            AppLogger.error("AgentDecisionView", f"Agent decision resume failed for thread {thread_id}: {exc}", exc=exc)
+            app_logger.blueError("Agent decision resume failed: %s", exc)
+            app_logger.redError("Agent decision resume failed for thread %s", thread_id, exc=exc)
             return Response(
                 {"error": f"Failed to process agent decision: {str(exc)}"},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR

@@ -5,16 +5,13 @@ import csv
 import json
 import base64
 import html
-import logging
 from typing import Any, Dict, List, Optional, Tuple, Union
 from pathlib import Path
 from django.conf import settings
 from django.core.mail import EmailMessage, EmailMultiAlternatives
-from tools.services.app_logger import AppLogger
+from core.logger import app_logger
 from tools.services.email_service import EmailService
 from tools.services.image_service import FileUploadService, ImageUploadService
-
-logger = logging.getLogger(__name__)
 
 
 class GeneralToolsError(Exception):
@@ -251,7 +248,8 @@ class ImageExtractorTool:
                 from rapidocr_onnxruntime import RapidOCR
                 cls._engine = RapidOCR()
             except Exception as e:
-                logger.warning("RapidOCR initialization warning: %s", e)
+                app_logger.blueError("RapidOCR initialization warning: %s", e)
+                app_logger.redError("RapidOCR initialization trace", exc=e)
         return cls._engine
 
     @classmethod
@@ -304,7 +302,8 @@ class ImageExtractorTool:
                         extracted_text = "\n".join(text_lines).strip()
                         engine_used = "rapidocr-onnxruntime"
                 except Exception as rocr_err:
-                    logger.warning("RapidOCR package error: %s. Trying fallback local OCR.", rocr_err)
+                    app_logger.blueError("RapidOCR package error: %s; trying fallback OCR", rocr_err)
+                    app_logger.redError("RapidOCR package error trace", exc=rocr_err)
 
             # 2. Secondary Package Engine: Pytesseract if binary is available
             if not extracted_text:
@@ -325,7 +324,8 @@ class ImageExtractorTool:
                             text_lines = [ln.strip() for ln in text_res.splitlines() if ln.strip()]
                             engine_used = "pytesseract"
                     except Exception as t_err:
-                        logger.warning("Pytesseract package error: %s", t_err)
+                        app_logger.blueError("Pytesseract package error: %s", t_err)
+                        app_logger.redError("Pytesseract package error trace", exc=t_err)
 
         except Exception as read_err:
             if cleanup and image_path:
@@ -335,16 +335,12 @@ class ImageExtractorTool:
         file_deleted = False
         if cleanup and image_path:
             file_deleted = FileUploadService.cleanup_file(image_path)
-            AppLogger.step(
-                "ImageExtractorTool",
-                f"Extracted content from '{os.path.basename(image_path)}' via {engine_used}. Temporary file deleted: {file_deleted}."
-            )
+            app_logger.blueInfo("ImageExtractorTool: extracted content via %s (cleanup=%s)", engine_used, file_deleted)
+            app_logger.redInfo("ImageExtractorTool file='%s' deleted=%s", os.path.basename(image_path), file_deleted)
         else:
             name = os.path.basename(image_path) if image_path else "image"
-            AppLogger.step(
-                "ImageExtractorTool",
-                f"Extracted content from '{name}' via {engine_used} ({len(extracted_text)} chars, {len(text_lines)} lines)."
-            )
+            app_logger.blueInfo("ImageExtractorTool: extracted content via %s (%s chars, %s lines)", engine_used, len(extracted_text), len(text_lines))
+            app_logger.redInfo("ImageExtractorTool source='%s'", name)
 
         return {
             "status": "success",
@@ -462,11 +458,11 @@ class EmailSenderTool:
 
         company = getattr(settings, 'COMPANY_NAME', 'BodhixTech')
 
-        # Detect functional context (welcome -> hello email, support/error -> support email, default -> info email)
-        eff_context = context or EmailService.detect_context(subject, body)
-        sender = from_email or EmailService.get_sender_for_context(eff_context)
+        default_sender = getattr(settings, 'BRAVO_INFO_EMAIL', 'info.cutomaitools@bodhixtech.in')
+        sender = (from_email or "").strip() or default_sender
 
-        AppLogger.debug("EmailSenderTool", f"Attempting Brevo SMTP dispatch to: {recipients} | Subject: '{subject}' | From: {sender} [Context: {eff_context}]")
+        app_logger.blueInfo("EmailSenderTool: dispatching email via Brevo SMTP")
+        app_logger.redInfo("EmailSenderTool dispatch to=%s subject='%s' from='%s'", recipients, subject, sender)
 
         try:
             if not html_body:
@@ -497,7 +493,6 @@ class EmailSenderTool:
                 recipient_list=recipients,
                 html_message=rendered_html,
                 from_email=sender,
-                context=eff_context,
                 attachments=attachments,
                 fail_silently=False,
             )
@@ -507,13 +502,12 @@ class EmailSenderTool:
                 "recipients": recipients,
                 "subject": subject,
                 "sender": sender,
-                "context": eff_context,
                 "attachments_count": len(attachments or []),
             }
 
         except Exception as exc:
-            logger.error("Failed to send email via Brevo SMTP: %s", str(exc), exc_info=True)
-            AppLogger.error("EmailSenderTool", f"FAILED to deliver email to {recipients}: {exc}", exc=exc)
+            app_logger.blueError("Failed to send email via Brevo SMTP: %s", str(exc))
+            app_logger.redError("Failed to deliver email to %s", recipients, exc=exc)
             raise GeneralToolsError(f"Email delivery failed: {str(exc)}")
 
     @classmethod
@@ -525,15 +519,15 @@ class EmailSenderTool:
         body = item.get("body", "")
         html_body = item.get("html_body")
         attachments = item.get("attachments")
+        from_email = item.get("from_email") or item.get("sender") or item.get("sender_email")
 
-        email_context = item.get("context") or item.get("recipient_type")
         send_res = cls.send(
             to_email=to_email,
             subject=subject,
             body=body,
             html_body=html_body,
             attachments=attachments,
-            context=email_context,
+            from_email=from_email,
         )
 
         # Cleanup temporary files attached to the email
@@ -575,7 +569,8 @@ class ApiCallerTool:
         if "Content-Type" not in req_headers and json_data is not None:
             req_headers["Content-Type"] = "application/json"
 
-        AppLogger.debug("ApiCallerTool", f"Dispatching {clean_method} request to: {url}")
+        app_logger.blueInfo("ApiCallerTool: dispatching %s request", clean_method)
+        app_logger.redInfo("ApiCallerTool %s request to: %s", clean_method, url)
 
         try:
             resp = requests.request(
@@ -593,7 +588,8 @@ class ApiCallerTool:
             except Exception:
                 parsed_data = resp.text[:2000]
 
-            AppLogger.debug("ApiCallerTool", f"SUCCESS! Status: {resp.status_code} | URL: {url}")
+            app_logger.blueInfo("ApiCallerTool: received HTTP %s", resp.status_code)
+            app_logger.redInfo("ApiCallerTool status=%s url=%s", resp.status_code, url)
 
             return {
                 "status": "success",
@@ -603,7 +599,8 @@ class ApiCallerTool:
             }
 
         except Exception as exc:
-            AppLogger.error("ApiCallerTool", f"FAILED API call to '{url}': {exc}", exc=exc)
+            app_logger.blueError("ApiCallerTool: API call failed: %s", exc)
+            app_logger.redError("ApiCallerTool failed for '%s'", url, exc=exc)
             raise GeneralToolsError(f"API call to '{url}' failed: {str(exc)}")
 
     @classmethod
@@ -799,9 +796,9 @@ GENERAL_TOOLS_REGISTRY: Dict[str, Dict[str, Any]] = {
         "title": "SMTP Email Dispatcher",
         "type": "action",
         "description": "Sends professional automated emails with recipient address, subject, body text or HTML, and optional document/PDF attachments via SMTP.",
-        "input_types": ["to_email", "subject", "body", "attachments"],
+        "input_types": ["to_email", "from_email", "subject", "body", "attachments"],
         "capabilities": ["email_dispatch", "notifications", "client_communication"],
-        "prompt_instruction": "Dispatches email via SMTP. Can send individual emails to each client or batch/summary to personal email.",
+        "prompt_instruction": "Dispatches email via SMTP. Can send individual emails to each client or batch/summary to personal email, selecting the appropriate from_email sender ID.",
         "supported_execution_modes": ["individual", "batch"],
         "required_item_fields": ["to_email", "subject", "body"],
         "executor": EmailSenderTool.execute_plan_item,
@@ -809,6 +806,9 @@ GENERAL_TOOLS_REGISTRY: Dict[str, Dict[str, Any]] = {
             "- Execution Modes:\n"
             "  * Use 'individual' when sending a separate email per client/record found in payload or input data.\n"
             "  * Use 'batch' when the user requests a single aggregated summary email sent to the deployer.\n"
+            "- Sender Selection ('from_email'):\n"
+            "  * Choose 'from_email' from the available 'email_sender_ids' provided in the prompt context based on the context of the email body and subject you are generating (hello email for welcome/greetings, support email for support/alerts/errors, info email for updates/summaries/reports).\n"
+            "  * If no sender fits or none is specified, default to the info email ID (default_sender).\n"
             "- Recipient Resolution:\n"
             "  * When a record contains an email address: set 'to_email' to that address, 'recipient_type': 'client', 'is_fallback_to_personal': false.\n"
             "  * When a record lacks an email address: look for the deployer's email in 'user_tool_data' (e.g. personal_email, email) or 'user_details'. Set 'to_email' to that deployer email, 'recipient_type': 'personal', and 'is_fallback_to_personal': true.\n"
@@ -832,6 +832,10 @@ GENERAL_TOOLS_REGISTRY: Dict[str, Dict[str, Any]] = {
                     "items": {
                         "type": "object",
                         "properties": {
+                            "from_email": {
+                                "type": "string",
+                                "description": "Sender email ID selected from email_sender_ids based on the email context (defaults to info email ID if omitted)."
+                            },
                             "to_email": {"type": "string", "description": "Valid recipient email address (client email or fallback personal_email)."},
                             "subject": {"type": "string", "description": "Contextual, professional email subject line."},
                             "body": {"type": "string", "description": "Concise, professional email body text or HTML template summarizing the relevant data."},
@@ -1141,7 +1145,7 @@ class ToolCatalogManager:
         Dynamically registers or updates a general tool in the registry at runtime.
         """
         GENERAL_TOOLS_REGISTRY[tool_name] = tool_def
-        logger.info("Dynamically registered general tool: '%s'", tool_name)
+        app_logger.blueInfo("Dynamically registered general tool: '%s'", tool_name)
 
     @classmethod
     def get_tools_catalog_for_reasoning(cls) -> str:
@@ -1318,7 +1322,8 @@ Return ONLY a valid JSON object matching this exact schema:
                 "reason": reason,
             }
         except Exception as eval_err:
-            logger.warning("LLM capability tool evaluation error: %s", str(eval_err))
+            app_logger.blueError("LLM capability tool evaluation error: %s", str(eval_err))
+            app_logger.redError("LLM capability tool evaluation error trace", exc=eval_err)
             return {
                 "can_fulfill": True,
                 "selected_tools": ["data_response"],
@@ -1363,7 +1368,8 @@ Return ONLY a valid JSON object matching this exact schema:
                     ),
                 )
             except Exception as mail_err:
-                logger.warning("Could not dispatch escalation email: %s", str(mail_err))
+                app_logger.blueError("Could not dispatch escalation email: %s", str(mail_err))
+                app_logger.redError("Escalation email dispatch error trace", exc=mail_err)
 
             return {
                 "is_supported": False,

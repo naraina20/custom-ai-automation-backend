@@ -1,10 +1,10 @@
-import logging
 from datetime import timedelta
 from typing import Optional, Tuple
 import requests
 from django.conf import settings
 from django.utils import timezone
 
+from core.logger import app_logger
 from tools.models import UserOAuthToken
 from tools.oauth_constants import (
     PROVIDER_GOOGLE,
@@ -20,8 +20,6 @@ from tools.oauth_constants import (
     DEFAULT_TOKENINFO_REQUEST_TIMEOUT,
     DEFAULT_REVOKE_REQUEST_TIMEOUT,
 )
-
-logger = logging.getLogger(__name__)
 
 
 class OAuthService:
@@ -61,7 +59,8 @@ class OAuthService:
         if not token_record.refresh_token:
             return False, None, f"Access token for provider '{provider}' is expired and no refresh token is stored."
 
-        logger.info("Attempting auto-refresh for expired %s token (User: %s)", provider, user_id)
+        app_logger.blueInfo("Attempting auto-refresh for expired %s OAuth token", provider)
+        app_logger.redInfo("Attempting auto-refresh for expired %s token (User: %s)", provider, user_id)
 
         try:
             if provider == PROVIDER_GOOGLE:
@@ -73,7 +72,8 @@ class OAuthService:
 
             if not success or not new_access_token:
                 if provider == PROVIDER_GOOGLE and ('invalid_grant' in str(err).lower() or 'revoked' in str(err).lower()):
-                    logger.warning("Google refresh token revoked for user %s. Purging token record from DB.", user_id)
+                    app_logger.blueInfo("Google refresh token revoked; purging token record from DB")
+                    app_logger.redInfo("Google refresh token revoked for user %s. Purging token record from DB.", user_id)
                     token_record.delete()
                 return False, None, err or "Token refresh failed."
 
@@ -85,11 +85,13 @@ class OAuthService:
                 token_record.token_expiry = timezone.now() + timedelta(hours=1)
             token_record.save(update_fields=['access_token', 'token_expiry', 'updated_at'])
 
-            logger.info("Successfully refreshed %s OAuth token for User %s", provider, user_id)
+            app_logger.blueInfo("Successfully refreshed %s OAuth token", provider)
+            app_logger.redInfo("Successfully refreshed %s OAuth token for User %s", provider, user_id)
             return True, new_access_token, None
 
         except Exception as exc:
-            logger.error("Exception during OAuth token refresh for %s: %s", provider, str(exc), exc_info=True)
+            app_logger.blueError("Exception during OAuth token refresh for %s: %s", provider, str(exc))
+            app_logger.redError("Exception during OAuth token refresh for %s", provider, exc=exc)
             return False, None, f"Exception during token refresh: {str(exc)}"
 
     @classmethod
@@ -119,7 +121,8 @@ class OAuthService:
                 granted_scopes = scope_str.split() if scope_str else []
                 return True, email, granted_scopes, None
         except requests.RequestException as net_err:
-            logger.warning("Network failure during Google tokeninfo check: %s", str(net_err))
+            app_logger.blueError("Network failure during Google tokeninfo check: %s", str(net_err))
+            app_logger.redError("Google tokeninfo network failure trace", exc=net_err)
             # On transient network error, fallback to local expiry check
             if not token_record.is_expired():
                 return True, token_record.account_email, [], None
@@ -133,7 +136,8 @@ class OAuthService:
                 token_record.access_token = new_access_token
                 token_record.token_expiry = timezone.now() + timedelta(seconds=expires_in or DEFAULT_TOKEN_EXPIRY_SECONDS)
                 token_record.save(update_fields=['access_token', 'token_expiry', 'updated_at'])
-                logger.info("Successfully refreshed Google OAuth token during live verification (User: %s)", token_record.user_id)
+                app_logger.blueInfo("Successfully refreshed Google OAuth token during live verification")
+                app_logger.redInfo("Refreshed Google OAuth token during live verification (User: %s)", token_record.user_id)
                 # Try to fetch scopes on newly refreshed token
                 try:
                     r2 = requests.get(tokeninfo_url, params={"access_token": new_access_token}, timeout=DEFAULT_TOKENINFO_REQUEST_TIMEOUT)
@@ -145,14 +149,16 @@ class OAuthService:
                     pass
                 return True, token_record.account_email, [], None
 
-            logger.warning(
+            app_logger.blueError("Google OAuth refresh failed: %s", refresh_err)
+            app_logger.redInfo(
                 "Google refresh failed for user '%s' (%s). Refresh error: %s",
                 token_record.user_id, token_record.account_email, refresh_err
             )
 
         # Step 3: Google rejected access_token and refresh failed/was revoked
-        logger.info(
-            "Google access was revoked or permanently expired for user '%s' (%s). Purging from database.",
+        app_logger.blueInfo("Google access revoked or permanently expired; purging token")
+        app_logger.redInfo(
+            "Google access revoked/expired for user '%s' (%s). Purging from database.",
             token_record.user_id, token_record.account_email
         )
         user_id = token_record.user_id
@@ -182,10 +188,12 @@ class OAuthService:
                     timeout=DEFAULT_REVOKE_REQUEST_TIMEOUT
                 )
             except Exception as exc:
-                logger.warning("Error notifying Google API during token revocation: %s", str(exc))
+                app_logger.blueError("Error notifying Google API during token revocation: %s", str(exc))
+                app_logger.redError("Google token revocation notification trace", exc=exc)
 
         token_record.delete()
-        logger.info("Successfully revoked and purged Google OAuth credentials for user: %s", user_id)
+        app_logger.blueInfo("Successfully revoked and purged Google OAuth credentials")
+        app_logger.redInfo("Successfully revoked and purged Google OAuth credentials for user: %s", user_id)
         return True, "Google account disconnected and credentials removed from database."
 
     @classmethod

@@ -1,15 +1,13 @@
 import os
 import json
-import logging
 from typing import Any, Dict, List, Optional, Tuple
 from django.conf import settings
 from django.utils import timezone
 from googleapiclient.discovery import build
 from google.oauth2.credentials import Credentials as UserCredentials
 
+from core.logger import app_logger
 from tools.models import GoogleProductCapability, SharedUserAsset, UserOAuthToken
-
-logger = logging.getLogger(__name__)
 
 PLATFORM_SERVICE_ACCOUNT_EMAIL = "narainad308@gmail.com"
 
@@ -98,7 +96,8 @@ class GoogleExecutorService:
                 info = json.loads(sa_json_raw) if isinstance(sa_json_raw, str) else sa_json_raw
                 return service_account.Credentials.from_service_account_info(info, scopes=scopes)
             except Exception as e:
-                logger.warning("Failed loading service account credentials from GOOGLE_SERVICE_ACCOUNT_JSON: %s", e)
+                app_logger.blueError("Failed loading service account credentials from JSON env: %s", e)
+                app_logger.redError("Service account JSON load trace", exc=e)
 
         # 2. Check settings or environment for JSON file path
         sa_file = getattr(settings, 'GOOGLE_SERVICE_ACCOUNT_FILE', None) or os.getenv('GOOGLE_SERVICE_ACCOUNT_FILE')
@@ -106,7 +105,8 @@ class GoogleExecutorService:
             try:
                 return service_account.Credentials.from_service_account_file(sa_file, scopes=scopes)
             except Exception as e:
-                logger.warning("Failed loading service account credentials from file %s: %s", sa_file, e)
+                app_logger.blueError("Failed loading service account credentials from file: %s", e)
+                app_logger.redError("Failed loading service account credentials from file %s", sa_file, exc=e)
 
         # 3. Fallback: Return None to indicate service account credentials are not configured
         return None
@@ -161,14 +161,15 @@ class GoogleExecutorService:
                 f"Quarantine Violation: File ID '{clean_file_id}' is not mapped to user profile '{user_id}'. "
                 f"Assets shared with {PLATFORM_SERVICE_ACCOUNT_EMAIL} must be registered under your account."
             )
-            logger.error(msg)
+            app_logger.blueError("Asset quarantine violation: file is not mapped to caller profile")
+            app_logger.redError(msg)
             return False, None, msg
 
         # Step 2: Cross-verify access against Google Drive API using Service Account
         sa_credentials = cls.get_service_account_credentials()
         if not sa_credentials:
             # If service account file is not yet deployed on server, record state and allow graceful dev mock
-            logger.warning(
+            app_logger.redInfo(
                 "Service account credentials not found in environment. Marking asset as verified with mock status in development."
             )
             asset.is_verified = True
@@ -204,7 +205,8 @@ class GoogleExecutorService:
                 "drive_id": file_meta.get('id'),
             }
             asset.save()
-            logger.info("Asset '%s' (%s) successfully cross-verified for user %s", asset.asset_name, clean_file_id, user_id)
+            app_logger.blueInfo("Asset successfully cross-verified")
+            app_logger.redInfo("Asset '%s' (%s) successfully cross-verified for user %s", asset.asset_name, clean_file_id, user_id)
             return True, asset, None
 
         except Exception as exc:
@@ -212,7 +214,8 @@ class GoogleExecutorService:
                 f"Google Drive verification failed for asset '{clean_file_id}': {str(exc)}. "
                 f"Please ensure you have shared this asset with '{PLATFORM_SERVICE_ACCOUNT_EMAIL}' with Editor/Viewer access."
             )
-            logger.error(err_msg)
+            app_logger.blueError("Google Drive asset verification failed: %s", str(exc))
+            app_logger.redError(err_msg, exc=exc)
             asset.is_verified = False
             asset.last_error = str(exc)
             asset.save(update_fields=['is_verified', 'last_error', 'updated_at'])
@@ -365,14 +368,20 @@ class GoogleExecutorService:
         ).exists()
 
         if not cap_exists:
-            logger.warning(
+            app_logger.redInfo(
                 "Executing uncataloged or custom Google capability: %s %s %s",
                 package_product_name, api_version, target_resource_path
             )
 
         # Asset Quarantine Check: If fileId or spreadsheetId or documentId is present
         file_id = kwargs.get('fileId') or kwargs.get('spreadsheetId') or kwargs.get('documentId') or kwargs.get('formId')
-        auth_mode = context.get('google_auth_mode') or item.get('google_auth_mode') or 'none'
+        auth_mode = (
+            context.get('drive_file_mode')
+            or item.get('drive_file_mode')
+            or context.get('google_auth_mode')
+            or item.get('google_auth_mode')
+            or 'none'
+        )
 
         if auth_mode == 'manual_delegation' and file_id:
             is_valid, asset, err = cls.verify_and_quarantine_asset(
@@ -400,7 +409,8 @@ class GoogleExecutorService:
                     token_rec.refresh_from_db()
                     credentials = cls.build_user_oauth_credentials(token_rec.access_token, token_rec=token_rec)
                 else:
-                    logger.warning("Failed refreshing Google token for user '%s': %s", user_id, err)
+                    app_logger.blueError("Failed refreshing Google token: %s", err)
+                    app_logger.redInfo("Failed refreshing Google token for user '%s': %s", user_id, err)
             else:
                 credentials = cls.build_user_oauth_credentials(token_rec.access_token, token_rec=token_rec)
 

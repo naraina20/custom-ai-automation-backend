@@ -1,5 +1,4 @@
 import json
-import logging
 from django.conf import settings
 from django.utils import timezone
 from rest_framework import status, serializers
@@ -31,8 +30,6 @@ from .schemas import (
 )
 from core.logger import app_logger
 
-logger = logging.getLogger(__name__)
-
 
 def build_schema_generator_system_prompt() -> str:
     """
@@ -48,7 +45,8 @@ def build_schema_generator_system_prompt() -> str:
             )
         caps_text = "\n".join(caps_list) if caps_list else "All standard Google products supported."
     except Exception as exc:
-        logger.warning("Could not load capabilities from database: %s", exc)
+        app_logger.blueError("Could not load capabilities from database: %s", exc)
+        app_logger.redError("Database capabilities query error", exc=exc)
         caps_text = "Gmail (gmail.send only), Calendar (v3), Docs (v1), Drive (v3), Forms (v1), Meet (v1), Sheets (v4)."
 
     company_name = getattr(settings, 'COMPANY_NAME', 'BodhixTech')
@@ -163,7 +161,8 @@ class ImproveDescriptionView(APIView):
                 status=status.HTTP_200_OK
             )
         except Exception as exc:
-            logger.error("Failed to improve description: %s", str(exc), exc_info=True)
+            app_logger.blueError("Failed to improve description: %s", str(exc))
+            app_logger.redError("Failed to improve description trace", exc=exc)
             return Response(
                 {"error": f"Failed to improve description: {str(exc)}"},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR
@@ -197,7 +196,8 @@ class ExtractToolTasksView(APIView):
             )
             return Response(result, status=status.HTTP_200_OK)
         except Exception as exc:
-            logger.error("Task extraction failed via LLM: %s", exc, exc_info=True)
+            app_logger.blueError("Task extraction failed via LLM: %s", exc)
+            app_logger.redError("Task extraction LLM error trace", exc=exc)
             return Response(
                 {"error": f"AI task extraction failed: {str(exc)}"},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR
@@ -246,7 +246,7 @@ class GenerateSchemaView(APIView):
             )
             used_model = meta.get("model") or "unknown"
             used_provider = meta.get("provider") or target_provider
-            app_logger.info(
+            app_logger.blueInfo(
                 "Form schema / capability validation generated successfully using model: '%s' (provider: %s)",
                 used_model,
                 used_provider,
@@ -277,7 +277,8 @@ class GenerateSchemaView(APIView):
 
             return Response(generated_data, status=status.HTTP_200_OK)
         except Exception as exc:
-            app_logger.error("Schema generation failed: %s", str(exc), exc_info=True)
+            app_logger.blueError("Schema generation failed: %s", str(exc))
+            app_logger.redError("Schema generation error trace", exc=exc)
             return Response(
                 {"error": f"Failed to generate tool schema: {str(exc)}"},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR
@@ -407,7 +408,7 @@ class CreateToolView(APIView):
 
     def post(self, request, *args, **kwargs):
         data = request.data.copy() if hasattr(request.data, 'copy') else dict(request.data)
-        author_id = getattr(request.user, 'user_id', None) or request.headers.get('X-User-Id') or data.get('author_id')
+        author_id = data.get('author_id')
         if author_id:
             data['author_id'] = author_id
 
@@ -576,7 +577,8 @@ class UploadImageView(APIView):
                 "size": uploaded_file.size,
             }, status=status.HTTP_201_CREATED)
         except Exception as exc:
-            logger.error("Failed to upload image: %s", exc, exc_info=True)
+            app_logger.blueError("Failed to upload image: %s", exc)
+            app_logger.redError("Image upload failure trace", exc=exc)
             return Response(
                 {"error": f"Failed to upload image: {str(exc)}"},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR

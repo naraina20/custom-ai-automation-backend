@@ -278,35 +278,48 @@ GROQ_MODELS_POOL = config(
 HF_GRAVITA_ENDPOINT = config('HF_GRAVITA_ENDPOINT', default='https://hf.space')
 HF_TOKEN = config('HF_TOKEN', default='')
 
-# Console Logging Configuration
+# Disable default loggers; all application logs go through core.logger.app_logger
 LOGGING = {
     'version': 1,
-    'disable_existing_loggers': False,
-    'formatters': {
-        'console_format': {
-            'format': '%(asctime)s [%(levelname)s] %(message)s',
-            'datefmt': '%H:%M:%S',
-        },
-    },
+    'disable_existing_loggers': True,
     'handlers': {
-        'console': {
-            'class': 'logging.StreamHandler',
-            'formatter': 'console_format',
+        'null': {
+            'class': 'logging.NullHandler',
         },
     },
     'root': {
-        'handlers': ['console'],
-        'level': 'INFO',
+        'handlers': ['null'],
+        'level': 'CRITICAL',
     },
     'loggers': {
-        'tools': {
-            'handlers': ['console'],
-            'level': 'DEBUG' if DEBUG else 'INFO',
+        'django': {
+            'handlers': ['null'],
+            'level': 'CRITICAL',
             'propagate': False,
         },
-        'django': {
-            'handlers': ['console'],
-            'level': 'INFO',
+        'django.request': {
+            'handlers': ['null'],
+            'level': 'CRITICAL',
+            'propagate': False,
+        },
+        'django.server': {
+            'handlers': ['null'],
+            'level': 'CRITICAL',
+            'propagate': False,
+        },
+        'tools': {
+            'handlers': ['null'],
+            'level': 'CRITICAL',
+            'propagate': False,
+        },
+        'tax_chat': {
+            'handlers': ['null'],
+            'level': 'CRITICAL',
+            'propagate': False,
+        },
+        'core': {
+            'handlers': ['null'],
+            'level': 'CRITICAL',
             'propagate': False,
         },
     },

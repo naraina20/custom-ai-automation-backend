@@ -1,11 +1,9 @@
 import json
-import logging
 from typing import Any, Dict, List, Optional
 from django.conf import settings
 
+from core.logger import app_logger
 from tools.services.llm_router import LLMRouter
-
-logger = logging.getLogger(__name__)
 
 
 class TaskExtractionError(Exception):
@@ -205,5 +203,6 @@ Return ONLY a valid JSON object matching this schema:
                 "admin_rules": list(ADMIN_PLATFORM_RULES.keys()),
             }
         except Exception as exc:
-            logger.error("Failed to extract tasks via LLM: %s", exc, exc_info=True)
+            app_logger.blueError("Failed to extract tasks via LLM: %s", exc)
+            app_logger.redError("Task extraction LLM failure trace", exc=exc)
             raise TaskExtractionError(f"AI task extraction failed: {str(exc)}") from exc

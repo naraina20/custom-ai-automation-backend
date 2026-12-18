@@ -1,16 +1,14 @@
 import json
-import logging
 import time
 from typing import Any, Dict, List, Optional, Tuple, Union
 import urllib.parse
 import requests
 
+from core.logger import app_logger
 from tools.models import SharedUserAsset
 from tools.oauth_constants import PROVIDER_GOOGLE
 from tools.services.oauth_service import OAuthService
 from tools.services.llm_router import LLMRouter, LLMProviderError
-
-logger = logging.getLogger(__name__)
 
 SHEETS_BASE_URL = "https://sheets.googleapis.com/v4/spreadsheets"
 
@@ -109,10 +107,7 @@ def _execute_sheets_api_request(
 
         # Handle 429 Rate Limit
         if resp.status_code == 429:
-            logger.warning(
-                "Google Sheets API 429 rate limit reached. Attempt %d/%d. Backing off...",
-                attempt + 1, max_retries
-            )
+            app_logger.blueError("Google Sheets API 429 rate limit reached (attempt %d/%d)", attempt + 1, max_retries)
             if attempt == max_retries - 1:
                 raise GoogleSheetsRateLimitError("Google Sheets API rate limit exceeded. Please try again shortly.", status_code=429)
             time.sleep(1 * (2 ** attempt))
@@ -121,12 +116,14 @@ def _execute_sheets_api_request(
         # Handle 401/403 Auth Error (Token Expired)
         if resp.status_code in (401, 403):
             if not token_refreshed and user_id:
-                logger.info("Google Sheets API returned %d. Attempting token auto-refresh for user %s.", resp.status_code, user_id)
+                app_logger.blueInfo("Google Sheets API returned %d; attempting token auto-refresh", resp.status_code)
+                app_logger.redInfo("Google Sheets API returned %d; refreshing token for user %s", resp.status_code, user_id)
                 success, new_token, err = OAuthService.get_or_refresh_token(user_id, PROVIDER_GOOGLE)
                 if success and new_token:
                     current_token = new_token
                     token_refreshed = True
-                    logger.info("Token successfully refreshed for user %s. Retrying Sheets API request.", user_id)
+                    app_logger.blueInfo("Google token refreshed; retrying Sheets API request")
+                    app_logger.redInfo("Token refreshed for user %s; retrying Sheets API request", user_id)
                     continue
                 else:
                     raise GoogleSheetsAuthError(f"Google OAuth authorization expired or invalid: {err or 'Refresh failed'}", status_code=resp.status_code)
@@ -335,10 +332,12 @@ Return ONLY a JSON object conforming strictly to this format:
                         r = r[:header_count]
                     adjusted.append(r)
             if adjusted:
-                logger.info("Successfully re-aligned misaligned row columns with LLM: %s", adjusted)
+                app_logger.blueInfo("Successfully re-aligned misaligned sheet row columns with LLM")
+                app_logger.redInfo("Re-aligned sheet rows", details=adjusted)
                 return adjusted
     except Exception as exc:
-        logger.warning("LLM row-alignment fix attempt failed: %s.", str(exc))
+        app_logger.blueError("LLM row-alignment fix attempt failed: %s", str(exc))
+        app_logger.redError("LLM row-alignment fix trace", exc=exc)
 
     return values
 
@@ -387,7 +386,8 @@ Return ONLY a JSON object conforming strictly to this format:
             if adjusted:
                 return adjusted
     except Exception as exc:
-        logger.warning("LLM row-length fix attempt failed: %s. Falling back to mechanical pad/trim.", str(exc))
+        app_logger.blueError("LLM row-length fix attempt failed; falling back to pad/trim")
+        app_logger.redError("LLM row-length fix trace", exc=exc)
 
     # Deterministic fallback pad/trim
     adjusted = []
@@ -440,10 +440,11 @@ def write_values(
         
         if mismatched_len or misaligned_cols:
             if misaligned_cols:
-                logger.info("Detected semantic column misalignment against headers %s. Triggering LLM column re-alignment.", expected_headers)
+                app_logger.blueInfo("Detected semantic column misalignment; triggering LLM column re-alignment")
+                app_logger.redInfo("Semantic misalignment against headers: %s", expected_headers)
                 aligned_values = fix_row_alignment_with_llm(headers=expected_headers, values=values)
             else:
-                logger.info("Detected row length mismatch against header count (%d). Triggering 1-time LLM alignment.", header_count)
+                app_logger.blueInfo("Detected row length mismatch (%d headers); triggering LLM alignment", header_count)
                 aligned_values = fix_row_lengths_with_llm(headers=expected_headers, values=values)
 
             return write_values(
@@ -717,7 +718,8 @@ def get_sheet_planner_context(
     try:
         ok, token, err = OAuthService.get_or_refresh_token(caller_uid, PROVIDER_GOOGLE)
         if not ok or not token:
-            logger.warning("Could not refresh Google token for user %s when building sheet planner context: %s", caller_uid, err)
+            app_logger.blueError("Could not refresh Google token for sheet planner context: %s", err)
+            app_logger.redInfo("Could not refresh Google token for user %s when building sheet planner context: %s", caller_uid, err)
             return ""
 
         sample = get_sheet_sample(target_sheet_id, sheet_title="Sheet1", sample_rows=2, access_token=token, user_id=caller_uid)
@@ -758,7 +760,8 @@ CRITICAL RULES FOR 'write_sheet':
 7. DO NOT swap columns (e.g. NEVER put email into Name, or name into City!). Each index of each row corresponds strictly to that column header.
 """
     except Exception as exc:
-        logger.warning("Failed to fetch target sheet schema for planner context: %s", exc)
+        app_logger.blueError("Failed to fetch target sheet schema for planner context: %s", exc)
+        app_logger.redError("Target sheet schema fetch trace", exc=exc)
         return ""
 
 
