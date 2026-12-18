@@ -71,6 +71,8 @@ jobs:
 
       - name: Resolve Target Git SHA Tag
         id: target
+        env:
+          HAS_SENTRY_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
         run: |
           if [ -n "${{ github.event.inputs.rollback_sha }}" ]; then
             echo "Selected Rollback SHA: ${{ github.event.inputs.rollback_sha }}"
@@ -79,9 +81,14 @@ jobs:
             echo "Selected Current Commit SHA: ${{ github.sha }}"
             echo "tag=${{ github.sha }}" >> $GITHUB_OUTPUT
           fi
+          if [ -n "$HAS_SENTRY_TOKEN" ]; then
+            echo "sentry_enabled=true" >> $GITHUB_OUTPUT
+          else
+            echo "sentry_enabled=false" >> $GITHUB_OUTPUT
+          fi
 
       - name: Create Sentry release
-        if: "${{ secrets.SENTRY_AUTH_TOKEN != '' }}"
+        if: steps.target.outputs.sentry_enabled == 'true'
         uses: getsentry/action-release@v3
         env:
           SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
