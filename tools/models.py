@@ -28,14 +28,7 @@ class CustomTool(models.Model):
         default='none',
         help_text="Target OAuth provider if authentication is required"
     )
-    add_gmail_oauth_flag = models.BooleanField(default=False, help_text="Whether tool requires Gmail send authorization")
     google_products = models.JSONField(default=list, blank=True, help_text="Detected Google products involved in tool execution")
-    google_auth_mode = models.CharField(
-        max_length=50,
-        default='none',
-        blank=True,
-        help_text="Active Google auth mode: oauth_full, granular_picker, manual_delegation, gmail_app_password, gmail_platform, none"
-    )
     form_schema = models.JSONField(
         default=dict,
         blank=True,
@@ -215,18 +208,34 @@ class UserToolDeployment(models.Model):
         default=False,
         help_text="Whether this specific deployment requires Human-In-The-Loop approval before execution"
     )
-    EMAIL_SERVICE_CHOICES = [
-        ('none', 'None'),
-        ('gmail', 'Gmail OAuth'),
-        ('google_app_password', 'Google App Password'),
-        ('company_email', 'Company Email / SMTP'),
-        ('platform_default', 'Platform Default'),
-    ]
+    notify_on_completion = models.BooleanField(
+        default=False,
+        help_text="Whether to send an email to the deployer when any task completed by this deployed tool"
+    )
+    class EmailService(models.TextChoices):
+        GMAIL = 'gmail'
+        APP_PASSWORD = 'app_password'
+        COMPANY_EMAIL = 'company_email'
+
+    class DriveFileMode(models.TextChoices):
+        GRANULAR_PICKER = 'granular_picker'
+        MANUAL_DELEGATION = 'manual_delegation'
+
     email_service = models.CharField(
         max_length=50,
-        choices=EMAIL_SERVICE_CHOICES,
-        default='none',
-        help_text="Email delivery service selected by user: gmail (OAuth), google_app_password, company_email, platform_default, none"
+        choices=EmailService.choices,
+        default=EmailService.COMPANY_EMAIL,
+        blank=True,
+        null=True,
+        help_text="Email delivery service selected by user: gmail, app_password, company_email"
+    )
+    drive_file_mode = models.CharField(
+        max_length=50,
+        choices=DriveFileMode.choices,
+        default=None,
+        blank=True,
+        null=True,
+        help_text="Google Drive file access mode selected by user: granular_picker, manual_delegation"
     )
     google_email = models.CharField(
         max_length=255,

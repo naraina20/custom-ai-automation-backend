@@ -23,4 +23,6 @@ dependencies = [
     "pillow>=10.4.0",
     "pytesseract>=0.3.10",
     "pyjwt[crypto]>=2.9.0",
+    "sentry-sdk[django]>=3.1.0",
+    "rapidocr-onnxruntime>=1.4.4",
 ]

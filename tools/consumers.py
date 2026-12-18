@@ -1,9 +1,7 @@
 import json
-import logging
 from django.conf import settings
 from channels.generic.websocket import AsyncWebsocketConsumer
-
-logger = logging.getLogger(__name__)
+from core.logger import app_logger, websocket_log
 
 
 class NotificationConsumer(AsyncWebsocketConsumer):
@@ -21,7 +19,9 @@ class NotificationConsumer(AsyncWebsocketConsumer):
         await self.channel_layer.group_add(self.group_name, self.channel_name)
         await self.accept()
 
-        logger.info("WebSocket connected for user: %s (channel: %s)", self.user_id, self.channel_name)
+        app_logger.blueInfo("WebSocket connected")
+        app_logger.redInfo("WebSocket connected for user: %s (channel: %s)", self.user_id, self.channel_name)
+        websocket_log.info("WebSocket connected", user_id=self.user_id)
 
         # Send initial confirmation handshake
         company = getattr(settings, 'COMPANY_NAME', 'BodhixTech')
@@ -34,7 +34,9 @@ class NotificationConsumer(AsyncWebsocketConsumer):
     async def disconnect(self, close_code):
         if hasattr(self, 'group_name'):
             await self.channel_layer.group_discard(self.group_name, self.channel_name)
-        logger.info("WebSocket disconnected for user: %s (code: %s)", getattr(self, 'user_id', 'unknown'), close_code)
+        app_logger.blueInfo("WebSocket disconnected (code: %s)", close_code)
+        app_logger.redInfo("WebSocket disconnected for user: %s (code: %s)", getattr(self, 'user_id', 'unknown'), close_code)
+        websocket_log.info("WebSocket disconnected", user_id=getattr(self, 'user_id', 'unknown'), close_code=close_code)
 
     async def receive(self, text_data=None, bytes_data=None):
         if not text_data:
@@ -45,7 +47,9 @@ class NotificationConsumer(AsyncWebsocketConsumer):
             if msg_type == "ping":
                 await self.send(text_data=json.dumps({"type": "pong", "status": "alive"}))
         except Exception as exc:
-            logger.warning("Error processing inbound WebSocket message: %s", str(exc))
+            app_logger.blueError("Error processing inbound WebSocket message: %s", str(exc))
+            app_logger.redError("Inbound WebSocket message trace", exc=exc)
+            websocket_log.exception(exc, "Error processing inbound WebSocket message", user_id=getattr(self, 'user_id', None))
 
     async def dispatch(self, message):
         """
@@ -68,7 +72,14 @@ class NotificationConsumer(AsyncWebsocketConsumer):
                 else:
                     await self.send(text_data=json.dumps({"type": "NOTIFICATION", "data": str(payload)}))
             except Exception as exc:
-                logger.warning("NotificationConsumer fallback dispatch failed for type %s: %s", message.get("type"), exc)
+                app_logger.blueError("NotificationConsumer fallback dispatch failed: %s", exc)
+                app_logger.redError("NotificationConsumer fallback dispatch failed for type %s", message.get("type"), exc=exc)
+                websocket_log.exception(
+                    exc,
+                    "NotificationConsumer fallback dispatch failed",
+                    user_id=getattr(self, 'user_id', None),
+                    message_type=message.get("type"),
+                )
 
     async def webhook_notification(self, event):
         """

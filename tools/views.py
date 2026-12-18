@@ -1,5 +1,4 @@
 import json
-import logging
 from django.conf import settings
 from django.utils import timezone
 from rest_framework import status, serializers
@@ -29,9 +28,7 @@ from .schemas import (
     SUPPORTED_TOOL_FORMAT_STR,
     UNSUPPORTED_FALLBACK_FORMAT_STR,
 )
-from core.logger import app_logger
-
-logger = logging.getLogger(__name__)
+from core.logger import app_logger, tools_view_log
 
 
 def build_schema_generator_system_prompt() -> str:
@@ -48,7 +45,9 @@ def build_schema_generator_system_prompt() -> str:
             )
         caps_text = "\n".join(caps_list) if caps_list else "All standard Google products supported."
     except Exception as exc:
-        logger.warning("Could not load capabilities from database: %s", exc)
+        app_logger.blueError("Could not load capabilities from database: %s", exc)
+        app_logger.redError("Database capabilities query error", exc=exc)
+        tools_view_log.exception(exc, "Could not load capabilities from database")
         caps_text = "Gmail (gmail.send only), Calendar (v3), Docs (v1), Drive (v3), Forms (v1), Meet (v1), Sheets (v4)."
 
     company_name = getattr(settings, 'COMPANY_NAME', 'BodhixTech')
@@ -163,7 +162,13 @@ class ImproveDescriptionView(APIView):
                 status=status.HTTP_200_OK
             )
         except Exception as exc:
-            logger.error("Failed to improve description: %s", str(exc), exc_info=True)
+            app_logger.blueError("Failed to improve description: %s", str(exc))
+            app_logger.redError("Failed to improve description trace", exc=exc)
+            tools_view_log.exception(
+                exc,
+                "Failed to improve description",
+                user_id=getattr(request.user, 'user_id', None),
+            )
             return Response(
                 {"error": f"Failed to improve description: {str(exc)}"},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR
@@ -195,9 +200,20 @@ class ExtractToolTasksView(APIView):
                 feedback=feedback,
                 current_tasks=current_tasks,
             )
+            tools_view_log.info(
+                "Extracted tool tasks",
+                user_id=getattr(request.user, 'user_id', None),
+                task_count=len(result.get("tasks") or []) if isinstance(result, dict) else None,
+            )
             return Response(result, status=status.HTTP_200_OK)
         except Exception as exc:
-            logger.error("Task extraction failed via LLM: %s", exc, exc_info=True)
+            app_logger.blueError("Task extraction failed via LLM: %s", exc)
+            app_logger.redError("Task extraction LLM error trace", exc=exc)
+            tools_view_log.exception(
+                exc,
+                "Task extraction failed via LLM",
+                user_id=getattr(request.user, 'user_id', None),
+            )
             return Response(
                 {"error": f"AI task extraction failed: {str(exc)}"},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR
@@ -246,10 +262,16 @@ class GenerateSchemaView(APIView):
             )
             used_model = meta.get("model") or "unknown"
             used_provider = meta.get("provider") or target_provider
-            app_logger.info(
+            app_logger.blueInfo(
                 "Form schema / capability validation generated successfully using model: '%s' (provider: %s)",
                 used_model,
                 used_provider,
+            )
+            tools_view_log.info(
+                "Generated tool schema",
+                user_id=getattr(request.user, 'user_id', None),
+                model=used_model,
+                provider=used_provider,
             )
 
             # Ensure expected default keys are present in generated_data
@@ -277,7 +299,14 @@ class GenerateSchemaView(APIView):
 
             return Response(generated_data, status=status.HTTP_200_OK)
         except Exception as exc:
-            app_logger.error("Schema generation failed: %s", str(exc), exc_info=True)
+            app_logger.blueError("Schema generation failed: %s", str(exc))
+            app_logger.redError("Schema generation error trace", exc=exc)
+            tools_view_log.exception(
+                exc,
+                "Schema generation failed",
+                user_id=getattr(request.user, 'user_id', None),
+                provider=target_provider,
+            )
             return Response(
                 {"error": f"Failed to generate tool schema: {str(exc)}"},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR
@@ -407,7 +436,7 @@ class CreateToolView(APIView):
 
     def post(self, request, *args, **kwargs):
         data = request.data.copy() if hasattr(request.data, 'copy') else dict(request.data)
-        author_id = getattr(request.user, 'user_id', None) or request.headers.get('X-User-Id') or data.get('author_id')
+        author_id = data.get('author_id')
         if author_id:
             data['author_id'] = author_id
 
@@ -429,6 +458,12 @@ class CreateToolView(APIView):
         serializer = CustomToolSerializer(data=data, context={'request': request})
         serializer.is_valid(raise_exception=True)
         tool = serializer.save()
+        tools_view_log.info(
+            "Created custom tool",
+            user_id=author_id or getattr(request.user, 'user_id', None),
+            tool_id=tool.id,
+            slug=tool.slug,
+        )
         return Response(
             CustomToolSerializer(tool, context={'request': request}).data,
             status=status.HTTP_201_CREATED
@@ -576,7 +611,9 @@ class UploadImageView(APIView):
                 "size": uploaded_file.size,
             }, status=status.HTTP_201_CREATED)
         except Exception as exc:
-            logger.error("Failed to upload image: %s", exc, exc_info=True)
+            app_logger.blueError("Failed to upload image: %s", exc)
+            app_logger.redError("Image upload failure trace", exc=exc)
+            tools_view_log.exception(exc, "Failed to upload image", user_id=user_id, filename=uploaded_file.name)
             return Response(
                 {"error": f"Failed to upload image: {str(exc)}"},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR

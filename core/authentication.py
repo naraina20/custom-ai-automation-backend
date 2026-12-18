@@ -1,4 +1,3 @@
-import logging
 import jwt
 from jwt import PyJWKClient
 from django.conf import settings
@@ -6,7 +5,7 @@ from decouple import config
 from rest_framework.authentication import BaseAuthentication, get_authorization_header
 from rest_framework.exceptions import AuthenticationFailed
 
-logger = logging.getLogger(__name__)
+from core.logger import app_logger, auth_log
 
 
 class ClerkUser:
@@ -96,7 +95,8 @@ class ClerkJWTAuthentication(BaseAuthentication):
                 if issuer.rstrip('/') != expected_issuer.rstrip('/'):
                     raise AuthenticationFailed(f"Token issuer mismatch. Expected '{expected_issuer}', got '{issuer}'.")
             elif issuer and not (issuer.endswith('.clerk.accounts.dev') or issuer.endswith('.clerk.com')):
-                logger.warning("Unrecognized Clerk issuer format: %s", issuer)
+                app_logger.redInfo("Unrecognized Clerk issuer format: %s", issuer)
+                auth_log.warning("Unrecognized Clerk issuer format", user_id=user_id, issuer=issuer)
 
             # 2. Determine verification method
             clerk_secret = getattr(settings, 'CLERK_SECRET_KEY', None) or config('CLERK_SECRET_KEY', default='')
@@ -118,7 +118,8 @@ class ClerkJWTAuthentication(BaseAuthentication):
                         }
                     )
                 except Exception as jwks_err:
-                    logger.warning("JWKS verification failed for issuer %s: %s", issuer, jwks_err)
+                    app_logger.redError("JWKS verification failed for issuer %s: %s", issuer, jwks_err, exc=jwks_err)
+                    auth_log.exception(jwks_err, "JWKS verification failed", user_id=user_id, issuer=issuer)
                     # If secret key is provided, try fallback
                     if clerk_secret and clerk_secret.startswith('sk_'):
                         try:
@@ -148,5 +149,7 @@ class ClerkJWTAuthentication(BaseAuthentication):
         except AuthenticationFailed:
             raise
         except Exception as e:
-            logger.error("Unexpected error verifying Clerk JWT: %s", str(e), exc_info=True)
+            app_logger.blueError("Unexpected error verifying Clerk JWT: %s", str(e))
+            app_logger.redError("Unexpected error verifying Clerk JWT", exc=e)
+            auth_log.exception(e, "Unexpected error verifying Clerk JWT", user_id=locals().get("user_id"))
             raise AuthenticationFailed(f"Authentication failed: {str(e)}")

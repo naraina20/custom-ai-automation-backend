@@ -1,13 +1,10 @@
 import json
-import logging
 import re
 import time
 from typing import Any, Dict, List, Optional, Tuple, Union
 import requests
 from django.conf import settings
-from tools.services.app_logger import AppLogger
-
-logger = logging.getLogger(__name__)
+from core.logger import app_logger, llm_log
 
 
 class LLMProviderError(Exception):
@@ -39,7 +36,7 @@ class GeminiQuotaManager:
             return False
         if time.time() >= unban_time:
             del cls._exhausted_models[model_name]
-            logger.info("Daily quota cooldown expired for Gemini model '%s'. Restoring to active pool.", model_name)
+            app_logger.blueInfo("Daily quota cooldown expired for Gemini model '%s'; restored to pool", model_name)
             return False
         return True
 
@@ -49,22 +46,28 @@ class GeminiQuotaManager:
         if is_daily:
             unban_time = cls._calculate_next_quota_reset()
             hours_left = max(0.1, (unban_time - now) / 3600)
-            logger.warning(
-                "Gemini model '%s' exhausted its DAILY request limit (RPD). Marked inactive for ~%.1f hours until reset.",
+            app_logger.blueError(
+                "Gemini model '%s' exhausted daily limit (RPD); inactive ~%.1fh",
                 model_name, hours_left
             )
         else:
             # Short 60-second cooldown for temporary per-minute (RPM) rate limits
             unban_time = now + 60.0
-            logger.warning("Gemini model '%s' hit a temporary RPM rate limit. Cooldown set for 60 seconds.", model_name)
+            app_logger.blueError("Gemini model '%s' hit RPM rate limit; 60s cooldown", model_name)
 
         cls._exhausted_models[model_name] = unban_time
+        llm_log.warning(
+            "Gemini model cooldown set",
+            provider="gemini",
+            model=model_name,
+            is_daily=is_daily,
+        )
 
     @classmethod
     def mark_model_unavailable(cls, model_name: str):
         """Marks a model as permanently unavailable/non-existent for this server session."""
         cls._exhausted_models[model_name] = time.time() + 86400.0
-        logger.warning("Gemini model '%s' is unavailable or not found. Excluded from active pool.", model_name)
+        app_logger.blueError("Gemini model '%s' unavailable; excluded from active pool", model_name)
 
     @classmethod
     def _calculate_next_quota_reset(cls) -> float:
@@ -110,7 +113,7 @@ class GroqQuotaManager:
             return False
         if time.time() >= unban_time:
             del cls._exhausted_models[model_name]
-            logger.info("Quota cooldown expired for Groq model '%s'. Restoring to active pool.", model_name)
+            app_logger.blueInfo("Quota cooldown expired for Groq model '%s'; restored to pool", model_name)
             return False
         return True
 
@@ -120,22 +123,28 @@ class GroqQuotaManager:
         if is_daily:
             unban_time = cls._calculate_next_quota_reset()
             hours_left = max(0.1, (unban_time - now) / 3600)
-            logger.warning(
-                "Groq model '%s' exhausted its DAILY limit (TPD/RPD). Marked inactive for ~%.1f hours until midnight UTC reset.",
+            app_logger.blueError(
+                "Groq model '%s' exhausted daily limit (TPD/RPD); inactive ~%.1fh",
                 model_name, hours_left
             )
         else:
             # Short 60-second cooldown for temporary per-minute (RPM/TPM) rate limits
             unban_time = now + 60.0
-            logger.warning("Groq model '%s' hit a temporary RPM/TPM rate limit. Cooldown set for 60 seconds.", model_name)
+            app_logger.blueError("Groq model '%s' hit RPM/TPM rate limit; 60s cooldown", model_name)
 
         cls._exhausted_models[model_name] = unban_time
+        llm_log.warning(
+            "Groq model cooldown set",
+            provider="groq",
+            model=model_name,
+            is_daily=is_daily,
+        )
 
     @classmethod
     def mark_model_unavailable(cls, model_name: str):
         """Marks a model as permanently unavailable/non-existent for this server session."""
         cls._exhausted_models[model_name] = time.time() + 86400.0
-        logger.warning("Groq model '%s' is unavailable or not found. Excluded from active pool.", model_name)
+        app_logger.blueError("Groq model '%s' unavailable; excluded from active pool", model_name)
 
     @classmethod
     def _calculate_next_quota_reset(cls) -> float:
@@ -346,7 +355,8 @@ class LLMRouter:
             "top_p": top_p if top_p is not None else 0.9,
         }
 
-        logger.info("Connecting to Hugging Face Gradio Space microservice: %s", src)
+        app_logger.blueInfo("Connecting to Hugging Face Gradio Space microservice")
+        app_logger.redInfo("HF Gradio Space endpoint: %s", src)
 
         # Execute call with Gradio Client targeting /openai_style_chat
         try:
@@ -399,7 +409,9 @@ class LLMRouter:
 
         except Exception as exc:
             err_str = str(exc)
-            logger.error("Error from HF Gravita Gradio microservice: %s", err_str, exc_info=True)
+            app_logger.blueError("Error from HF Gravita Gradio microservice: %s", err_str)
+            app_logger.redError("HF Gravita Gradio microservice trace", exc=exc)
+            llm_log.exception(exc, "HF Gravita Gradio microservice error", provider="hf_gravita")
 
             # Catch 429 Rate Limit / Quota Exceeded structures
             if "429" in err_str or "quota" in err_str.lower() or "rate limit" in err_str.lower():
@@ -477,13 +489,13 @@ class LLMRouter:
 
             # If all models in the pool were marked exhausted, try all of them anyway as a safety measure
             if not active_models:
-                logger.warning("All Gemini models were marked exhausted for today. Retrying full pool as a fallback.")
+                app_logger.blueInfo("All Gemini models were marked exhausted; retrying full pool")
                 active_models = list(configured_pool)
 
             last_gemini_error = None
             for model_name in active_models:
                 try:
-                    logger.info("Attempting Gemini generation with model: %s", model_name)
+                    app_logger.blueInfo("Attempting Gemini generation with model: %s", model_name)
                     gen_config = {
                         "temperature": temperature,
                         "max_output_tokens": max(max_tokens, 4096),
@@ -527,9 +539,15 @@ class LLMRouter:
                         # Mark this model exhausted so subsequent requests instantly skip it
                         GeminiQuotaManager.mark_model_exhausted(model_name, is_daily=is_daily)
 
-                    logger.warning(
-                        "Gemini model '%s' failed: %s. Switching to next available model in pool.",
-                        model_name, err_str
+                    app_logger.blueError("Gemini model '%s' failed: %s; switching model", model_name, err_str)
+                    app_logger.redError("Gemini model '%s' failure trace", model_name, exc=exc)
+                    llm_log.exception(
+                        exc,
+                        "Gemini model failed; switching model",
+                        provider="gemini",
+                        model=model_name,
+                        is_quota=is_quota,
+                        is_daily=is_daily,
                     )
                     last_gemini_error = exc
                     continue
@@ -587,18 +605,14 @@ class LLMRouter:
             active_models = [m for m in configured_pool if not GroqQuotaManager.is_model_exhausted(m)]
 
             if not active_models:
-                logger.warning("All Groq models were marked exhausted. Retrying full pool as a fallback.")
+                app_logger.blueInfo("All Groq models were marked exhausted; retrying full pool")
                 active_models = list(configured_pool)
 
             last_groq_error = None
             for model_name in active_models:
                 try:
                     stats = cls.calculate_messages_stats(messages)
-                    AppLogger.step(
-                        "LLMRouter",
-                        f"[Groq Input Token Count] Model: {model_name} | Est Tokens: ~{stats['estimated_tokens']:,} | Chars: {stats['total_chars']:,} | Words: {stats['total_words']:,} (json_mode={json_mode})"
-                    )
-                    logger.info(
+                    app_logger.redInfo(
                         "[Groq Input Token Count] Model: %s | Est Tokens: ~%s | Chars: %s | Words: %s | Messages: %s (json_mode=%s)",
                         model_name,
                         f"{stats['estimated_tokens']:,}",
@@ -621,7 +635,7 @@ class LLMRouter:
                     except Exception as req_err:
                         err_msg = str(req_err).lower()
                         if json_mode and ("response_format" in err_msg or "json_validate" in err_msg):
-                            logger.info("Model '%s' does not support response_format. Retrying without it.", model_name)
+                            app_logger.blueInfo("Model '%s' does not support response_format; retrying without it", model_name)
                             create_params.pop("response_format", None)
                             completion = client.chat.completions.create(**create_params)
                         else:
@@ -650,9 +664,15 @@ class LLMRouter:
                     if is_quota:
                         GroqQuotaManager.mark_model_exhausted(model_name, is_daily=is_daily)
 
-                    logger.warning(
-                        "Groq model '%s' failed: %s. Switching to next available model in pool.",
-                        model_name, err_str
+                    app_logger.blueError("Groq model '%s' failed: %s; switching model", model_name, err_str)
+                    app_logger.redError("Groq model '%s' failure trace", model_name, exc=exc)
+                    llm_log.exception(
+                        exc,
+                        "Groq model failed; switching model",
+                        provider="groq",
+                        model=model_name,
+                        is_quota=is_quota,
+                        is_daily=is_daily,
                     )
                     last_groq_error = exc
                     continue
@@ -726,11 +746,7 @@ class LLMRouter:
         """
         # Log input message statistics & estimated tokens before calling LLM
         stats = cls.calculate_messages_stats(messages)
-        AppLogger.step(
-            "LLMRouter",
-            f"[LLM Route Start] Input Tokens: ~{stats['estimated_tokens']:,} | Chars: {stats['total_chars']:,} | Words: {stats['total_words']:,} | Messages: {stats['messages_count']} (Tier: {tier}, Requested Provider: {requested_provider or 'auto'})"
-        )
-        logger.info(
+        app_logger.redInfo(
             "[LLM Route Start] Input Tokens: ~%s | Chars: %s | Words: %s | Messages: %s | Tier: %s | Requested Provider: %s",
             f"{stats['estimated_tokens']:,}",
             f"{stats['total_chars']:,}",
@@ -797,14 +813,20 @@ class LLMRouter:
                     return result
 
             except ZeroGPUQuotaExceededError as quota_err:
-                logger.warning("HF ZeroGPU Quota limit reached (HTTP 429). Falling back to backup provider: %s", str(quota_err))
+                app_logger.blueError("HF ZeroGPU quota limit reached (HTTP 429); falling back to backup provider")
+                app_logger.redError("HF ZeroGPU quota error details: %s", str(quota_err), exc=quota_err)
+                llm_log.exception(quota_err, "HF ZeroGPU quota limit reached", provider="hf_gravita", tier=tier)
                 last_error = quota_err
                 continue
             except Exception as exc:
-                logger.warning("Provider %s failed: %s. Attempting fallback if available.", provider, str(exc))
+                app_logger.blueError("LLM provider %s failed: %s; attempting fallback", provider, str(exc))
+                app_logger.redError("LLM provider %s failure trace", provider, exc=exc)
+                llm_log.exception(exc, "LLM provider failed; attempting fallback", provider=provider, tier=tier)
                 last_error = exc
                 continue
 
         errors_summary = f"All configured LLM providers failed. Last error: {str(last_error)}"
-        logger.error(errors_summary)
+        app_logger.blueError(errors_summary)
+        app_logger.redError("All configured LLM providers failed", exc=last_error)
+        llm_log.exception(last_error, "All configured LLM providers failed", tier=tier, providers=provider_attempts)
         raise LLMProviderError(errors_summary)

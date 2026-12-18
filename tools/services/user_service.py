@@ -1,11 +1,9 @@
-import logging
 import time
 import requests
 from typing import Optional, Dict, Any
 from django.conf import settings
 from decouple import config
-
-logger = logging.getLogger(__name__)
+from core.logger import app_logger, user_service_log
 
 # In-memory cache for Clerk user details: user_id -> (timestamp, data_dict)
 _CLERK_USER_CACHE: Dict[str, tuple[float, Dict[str, Any]]] = {}
@@ -45,7 +43,7 @@ class UserService:
         ).strip()
 
         if not clerk_secret or clerk_secret.startswith('sk_test_...'):
-            logger.debug("CLERK_SECRET_KEY is not configured; skipping Clerk user fetch for %s", clean_user_id)
+            app_logger.redInfo("CLERK_SECRET_KEY is not configured; skipping Clerk user fetch for %s", clean_user_id)
             return None
 
         url = f"https://api.clerk.com/v1/users/{clean_user_id}"
@@ -96,15 +94,19 @@ class UserService:
                 _CLERK_USER_CACHE[clean_user_id] = (now, result)
                 return result
             else:
-                logger.warning(
+                app_logger.blueError("Clerk API user fetch returned status %s", resp.status_code)
+                app_logger.redInfo(
                     "Clerk API user fetch returned status %s for user %s: %s",
                     resp.status_code,
                     clean_user_id,
                     resp.text[:200],
                 )
+                user_service_log.warning("Clerk API user fetch failed", user_id=clean_user_id, status_code=resp.status_code)
                 return None
         except Exception as exc:
-            logger.error("Exception fetching Clerk user details for %s: %s", clean_user_id, str(exc))
+            app_logger.blueError("Exception fetching Clerk user details: %s", str(exc))
+            app_logger.redError("Exception fetching Clerk user details for %s", clean_user_id, exc=exc)
+            user_service_log.exception(exc, "Exception fetching Clerk user details", user_id=clean_user_id)
             return None
 
     @classmethod
@@ -132,7 +134,8 @@ class UserService:
             if tok and tok.account_email:
                 return tok.account_email.strip()
         except Exception as e:
-            logger.debug("Could not lookup UserOAuthToken for user %s: %s", clean_user_id, e)
+            app_logger.redError("Could not lookup UserOAuthToken for user %s", clean_user_id, exc=e)
+            user_service_log.exception(e, "Could not lookup UserOAuthToken", user_id=clean_user_id)
 
         # Step 2: Try Clerk API
         clerk_data = cls.fetch_clerk_user(clean_user_id)

@@ -2,7 +2,6 @@ import os
 from pathlib import Path
 import base64
 import json
-import logging
 import operator
 import re
 import uuid
@@ -23,6 +22,7 @@ from langgraph.checkpoint.base import (
     CheckpointTuple,
 )
 from langgraph.graph import END, START, StateGraph
+import sentry_sdk
 
 from tools.models import (
     CustomTool,
@@ -33,6 +33,7 @@ from tools.models import (
     WebhookEventJob,
 )
 from tools.services.notification_service import NotificationService
+from tools.services.email_service import EmailService
 from tools.services.oauth_service import OAuthService
 from tools.services.general_tools import (
     DocumentExtractorTool,
@@ -45,12 +46,19 @@ from tools.services.general_tools import (
     ToolCatalogManager,
     GeneralToolsError,
 )
+from core.logger import (
+    app_logger,
+    graph_log,
+    set_sentry_trace_context,
+    node_tool_selector_log,
+    node_context_creator_log,
+    node_tool_planner_log,
+    node_hitl_gatekeeper_log,
+    node_tool_executor_log,
+)
 from tools.services.llm_router import LLMRouter
-from tools.services.app_logger import AppLogger
 from tools.services.image_service import FileUploadService, ImageUploadService
 from tools.schemas import CONTEXT_CREATOR_FORMAT_STR
-
-logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -317,6 +325,7 @@ class AgentState(TypedDict):
     tool_id: int
     tool_slug: str
     user_id: str
+    deployment_id: Optional[int]
     thread_id: Optional[str]
 
     # Standardized 4 data fields with exact user names & descriptions
@@ -345,7 +354,9 @@ class AgentState(TypedDict):
     # Google Products Integration & Asset Quarantine fields
     add_gmail_oauth_flag: Optional[bool]
     google_products: List[str]
+    drive_file_mode: Optional[str]
     google_auth_mode: Optional[str]
+    email_sender_ids: Optional[Dict[str, Any]]
     quarantined_assets_verified: bool
     google_capability_context: Optional[Dict[str, Any]]
     is_app_execution: Optional[bool]
@@ -359,6 +370,18 @@ class AgentState(TypedDict):
 # ---------------------------------------------------------------------------
 # 3. LangGraph Graph Nodes
 # ---------------------------------------------------------------------------
+def _node_ctx(state: AgentState) -> Dict[str, Any]:
+    """Extract canonical Sentry filter fields from AgentState for every graph node."""
+    deploy_data = state.get("deploy_tool_data") or state.get("user_tool_data") or {}
+    deployer = state.get("deployer_data") or state.get("user_details") or {}
+    return {
+        "user_id": state.get("user_id") or deployer.get("user_id") or "",
+        "tool_id": state.get("tool_id"),
+        "deployment_id": state.get("deployment_id") or deploy_data.get("deployment_id"),
+        "thread_id": state.get("thread_id") or "",
+    }
+
+
 def tool_selector_node(state: AgentState) -> Dict[str, Any]:
     """
     Node 1 (Tool Selector):
@@ -434,10 +457,13 @@ def tool_selector_node(state: AgentState) -> Dict[str, Any]:
                 auth_token = token_val
                 break
 
-    AppLogger.step(
-        "Node 1: Tool Selector",
-        f"Selected general tools for '{tool.title}': {selected_tools}",
-        {"selected_tools": selected_tools, "reason": decision.get("reason", "")}
+    app_logger.blueInfo("Node 1: Selected general tools for '%s': %s", tool.title, selected_tools)
+    app_logger.redInfo("Node 1 Tool Selector reason", details={"selected_tools": selected_tools, "reason": decision.get("reason", "")})
+    node_tool_selector_log.info(
+        f"Selected general tools for '{tool.title}'",
+        selected_tools=selected_tools,
+        reason=decision.get("reason", ""),
+        **_node_ctx(state),
     )
 
     out_payload = {
@@ -450,7 +476,8 @@ def tool_selector_node(state: AgentState) -> Dict[str, Any]:
         "tool_owner_data": tool_owner_data,
         "google_products": getattr(tool, "google_products", []) if tool else [],
         "add_gmail_oauth_flag": getattr(tool, "add_gmail_oauth_flag", False) if tool else False,
-        "google_auth_mode": (deploy_tool_data or {}).get("google_auth_mode") or (getattr(tool, "google_auth_mode", "none") if tool else "none"),
+        "drive_file_mode": (deploy_tool_data or {}).get("drive_file_mode"),
+        "google_auth_mode": (deploy_tool_data or {}).get("drive_file_mode") or (deploy_tool_data or {}).get("google_auth_mode") or (getattr(tool, "google_auth_mode", None) if tool else None) or "none",
         # Backward compatibility aliases:
         "user_details": deployer_data,
         "user_tool_data": deploy_tool_data,
@@ -566,9 +593,9 @@ def context_creator_node(state: AgentState) -> Dict[str, Any]:
 
     if flat_docs:
         state["documents"] = raw_docs
-        AppLogger.step(
-            "Node 2: Context Creator",
-            f"Input files detected: {len(flat_docs)} document(s) available for processing/extraction.",
+        app_logger.blueInfo("Node 2 (Context Creator): %d input document(s) detected", len(flat_docs))
+        app_logger.redInfo(
+            "Node 2 Context Creator input files",
             details={
                 "documents": [
                     {
@@ -580,10 +607,11 @@ def context_creator_node(state: AgentState) -> Dict[str, Any]:
                     }
                     for d in flat_docs
                 ]
-            }
+            },
         )
     else:
-        AppLogger.step("Node 2: Context Creator", "No input files detected. Continuing with empty file context.")
+        app_logger.blueInfo("Node 2 (Context Creator): No input files detected")
+        node_context_creator_log.info("No input files detected", **_node_ctx(state))
         return {
             "extracted_context": "",
             "email_attachments": [],
@@ -643,7 +671,9 @@ Return ONLY a valid JSON object matching this exact schema:
         else:
             decision_data = json.loads(str(llm_res))
     except Exception as llm_err:
-        logger.warning("Context Creator LLM reasoning error: %s. Defaulting to extraction for all files.", llm_err)
+        app_logger.blueError("Context Creator LLM reasoning error: %s; defaulting to extraction", llm_err)
+        app_logger.redError("Context Creator LLM error trace", exc=llm_err)
+        node_context_creator_log.exception(llm_err, "Context Creator LLM reasoning error; defaulting to extraction", **_node_ctx(state))
         decision_data = {
             "extraction": docs_summary,
             "email_attach": [],
@@ -653,14 +683,18 @@ Return ONLY a valid JSON object matching this exact schema:
     extraction_items = decision_data.get("extraction") or []
     email_attach_items = decision_data.get("email_attach") or []
 
-    AppLogger.step(
-        "Node 2: Context Creator",
-        f"Context evaluation: {len(extraction_items)} file(s) to extract, {len(email_attach_items)} file(s) to attach to email.",
+    app_logger.blueInfo(
+        "Node 2 (Context Creator): %d file(s) to extract, %d file(s) to attach",
+        len(extraction_items),
+        len(email_attach_items),
+    )
+    app_logger.redInfo(
+        "Context Creator plan details",
         details={
             "files_to_extract": [item.get("file_name") for item in extraction_items],
             "files_to_attach": [item.get("file_name") for item in email_attach_items],
-            "reasoning": decision_data.get("reasoning", "")
-        }
+            "reasoning": decision_data.get("reasoning", ""),
+        },
     )
 
     email_attach_paths = set(
@@ -682,10 +716,8 @@ Return ONLY a valid JSON object matching this exact schema:
             if f_type == "image":
                 ocr_res = ImageExtractorTool.extract_from_image(f_path, cleanup=False)
                 extracted_text = ocr_res.get("extracted_text") or ocr_res.get("text") or ""
-                AppLogger.step(
-                    "Node 2: Context Creator",
-                    f"Extracted image text from '{f_name}' using package OCR ({ocr_res.get('engine', 'package')}): {len(extracted_text)} characters."
-                )
+                app_logger.blueInfo("Node 2 (Context Creator): extracted image text (%d chars)", len(extracted_text))
+                app_logger.redInfo("Extracted image '%s' via %s", f_name, ocr_res.get('engine', 'package'))
             elif f_type in ["pdf", "csv", "document", "text"]:
                 with open(f_path, "rb") as f:
                     file_bytes = f.read()
@@ -699,7 +731,9 @@ Return ONLY a valid JSON object matching this exact schema:
                 doc_res = DocumentExtractorTool.extract(file_bytes, ext)
                 extracted_text = doc_res.get("text") or ""
         except Exception as ex_err:
-            logger.error("Extraction error for '%s': %s", f_path, ex_err, exc_info=True)
+            app_logger.blueError("Document extraction error: %s", ex_err)
+            app_logger.redError("Extraction error for '%s'", f_path, exc=ex_err)
+            node_context_creator_log.exception(ex_err, "Document extraction error", file_name=f_name, file_type=f_type, **_node_ctx(state))
             extracted_text = f"[Extraction error: {ex_err}]"
 
         if extracted_text.strip():
@@ -715,21 +749,27 @@ Return ONLY a valid JSON object matching this exact schema:
     final_extracted_context = "\n\n".join(extracted_sections).strip()
     final_email_attachments = list(email_attach_paths)
 
-    AppLogger.step(
-        "Node 2: Context Creator",
-        f"Context Creator finished: {len(extraction_items)} extracted, {len(final_email_attachments)} attached to email.",
-        {
-            "extracted_length": len(final_extracted_context),
-            "email_attachments": final_email_attachments,
-            "reasoning": decision_data.get("reasoning", "")
-        }
+    app_logger.blueInfo(
+        "Node 2 (Context Creator) finished: %d extracted, %d attached",
+        len(extraction_items),
+        len(final_email_attachments),
     )
-
-    AppLogger.info("Context Creator finished", {
-        "extracted_context": final_extracted_context,
-        "email_attachments": final_email_attachments,
-        "reasoning": decision_data.get("reasoning", "")
-    })
+    node_context_creator_log.info(
+        "Context Creator finished",
+        extracted_count=len(extraction_items),
+        attachments_count=len(final_email_attachments),
+        extracted_length=len(final_extracted_context),
+        **_node_ctx(state),
+    )
+    app_logger.redInfo(
+        "Context Creator output details",
+        details={
+            "extracted_length": len(final_extracted_context),
+            "extracted_context": final_extracted_context,
+            "email_attachments": final_email_attachments,
+            "reasoning": decision_data.get("reasoning", ""),
+        },
+    )
 
     return {
         "extracted_context": final_extracted_context,
@@ -808,23 +848,38 @@ def tool_planner_node(state: AgentState) -> Dict[str, Any]:
     if getattr(tool, 'tasks', None) and tool.tasks.strip():
         effective_description += f"\nTasks: {tool.tasks.strip()}"
 
-    # Log all 4 context data objects and OCR length via AppLogger
-    AppLogger.step(
-        "tool_planner_node",
-        f"Planner context data for '{tool.title}' (ID: {tool_id}) | OCR text length: {len(extracted_context)} chars",
+    app_logger.blueInfo("Planner building context for '%s' (Tool #%s)", tool.title, tool_id)
+    app_logger.redInfo(
+        "Planner context data (OCR=%d chars)",
+        len(extracted_context),
         details={
             "ocr_content_length": len(extracted_context),
             "deploy_tool_data": deploy_tool_data,
             "webhook_data": webhook_data,
             "deployer_data": deployer_data,
             "tool_owner_data": tool_owner_data,
-        }
+        },
     )
 
     deploy_str = json.dumps(deploy_tool_data, default=str, indent=2)
     webhook_str = json.dumps(webhook_data, default=str, indent=2) if webhook_data is not None else "{}"
     deployer_str = json.dumps(deployer_data, default=str, indent=2)
     owner_str = json.dumps(tool_owner_data, default=str, indent=2)
+
+    email_sender_ids = (
+        state.get("email_sender_ids")
+        or (deploy_tool_data or {}).get("email_sender_ids")
+        or EmailService.get_sender_ids_payload()
+    )
+    email_senders_section = ""
+    if "send_email" in selected_tools:
+        email_senders_section = (
+            "\n=== Available Email Sender IDs ===\n"
+            f"{json.dumps(email_sender_ids, default=str, indent=2)}\n"
+            "Sender Selection Rule: According to the context of the email subject and body you are creating for `send_email`, "
+            "select the appropriate sender email ID from the options above and pass it in `from_email` "
+            "(if uncertain or no sender matches, use `default_sender` / info email ID).\n"
+        )
 
     planner_prompt = f"""You are the Master Agent Execution Planner for {company}.
 Ordered Tools to execute: {json.dumps(selected_tools)}
@@ -833,6 +888,7 @@ Ordered Tools to execute: {json.dumps(selected_tools)}
 {tools_schemas_str}
 {sheet_context_section}
 {ocr_context_section}
+{email_senders_section}
 
 === Context Data ===
 Title: {tool.title}
@@ -885,14 +941,22 @@ Return a valid JSON object with 'execution_plans' matching the exact tool schema
         for plan in execution_plans:
             plan_tool = plan.get("tool")
             items = plan.get("items", [])
-            AppLogger.debug(
-                "Node 2: Tool Planner",
-                f"LLM Planned Tool Output for [{plan_tool}] (Mode: {plan.get('execution_mode')}, Items: {len(items)}):",
-                details=plan
+            app_logger.redInfo(
+                "Node 2 Tool Planner output for [%s] (Mode=%s, Items=%d)",
+                plan_tool,
+                plan.get("execution_mode"),
+                len(items),
+                details=plan,
             )
 
     except Exception as plan_err:
-        AppLogger.log_critical(
+        node_tool_planner_log.exception(
+            plan_err,
+            "LLM execution planning failed",
+            selected_tools=selected_tools,
+            **_node_ctx(state),
+        )
+        app_logger.log_critical(
             message=f"LLM execution planning failed: {str(plan_err)}",
             category="llm_error",
             exc=plan_err,
@@ -913,10 +977,17 @@ Return a valid JSON object with 'execution_plans' matching the exact tool schema
             ],
         }
 
-    AppLogger.step(
-        "Node 2: Tool Planner",
-        f"Generated {len(execution_plans)} execution plan(s) matching general tool schemas in order: {[p.get('tool') for p in execution_plans]}. HITL: {requires_hitl}.",
-        {"plans": [p.get("tool") for p in execution_plans], "requires_hitl": requires_hitl}
+    app_logger.blueInfo(
+        "Node 2 (Tool Planner): generated %d plan(s): %s (HITL=%s)",
+        len(execution_plans),
+        [p.get("tool") for p in execution_plans],
+        requires_hitl,
+    )
+    node_tool_planner_log.info(
+        f"Generated {len(execution_plans)} execution plan(s)",
+        plans=[p.get("tool") for p in execution_plans],
+        requires_hitl=requires_hitl,
+        **_node_ctx(state),
     )
 
     if state.get("is_app_execution"):
@@ -961,10 +1032,12 @@ def hitl_gatekeeper(state: AgentState) -> Dict[str, Any]:
     requires_hitl = bool(deploy_tool_data.get("requires_hitl", state.get("requires_hitl", False)))
     current_status = state.get("approval_status", "pending")
 
-    AppLogger.step(
-        "Node 3: HITL Gatekeeper",
-        f"Checking HITL policy: requires_hitl={requires_hitl}, approval_status='{current_status}'.",
-        {"requires_hitl": requires_hitl, "approval_status": current_status}
+    app_logger.blueInfo("Node 3 (HITL Gatekeeper): requires_hitl=%s, status='%s'", requires_hitl, current_status)
+    node_hitl_gatekeeper_log.info(
+        "Checking HITL policy",
+        requires_hitl=requires_hitl,
+        approval_status=current_status,
+        **_node_ctx(state),
     )
 
     if requires_hitl and current_status != "approved":
@@ -982,11 +1055,8 @@ def hitl_gatekeeper(state: AgentState) -> Dict[str, Any]:
 
         details = f"Authorization required: {', '.join(plan_summaries) if plan_summaries else 'planned actions'}"
 
-        AppLogger.step(
-            "Node 3: HITL Gatekeeper",
-            f"Execution halted by HITL policy for tool '{tool_title}'. Awaiting approval.",
-            {"details": details}
-        )
+        app_logger.blueInfo("Node 3 (HITL Gatekeeper): halted for '%s'; awaiting approval", tool_title)
+        app_logger.redInfo("HITL halt details", details={"details": details})
 
         # Resolve target recipient email for HITL notification
         deployer_data = state.get("deployer_data") or {}
@@ -1033,10 +1103,11 @@ def hitl_gatekeeper(state: AgentState) -> Dict[str, Any]:
 
         actual_thread_id = state.get("thread_id") or str(uuid.uuid4())
 
-        AppLogger.step(
-            "Node 3: HITL Gatekeeper",
-            f"Execution halted by HITL policy for tool '{tool_title}'. Awaiting approval from {hitl_email or 'system default'}.",
-            {"details": details, "target_email": hitl_email, "thread_id": actual_thread_id}
+        app_logger.redInfo(
+            "Node 3 HITL target email=%s thread_id=%s",
+            hitl_email or 'system default',
+            actual_thread_id,
+            details={"details": details},
         )
 
         NotificationService.broadcast_hitl_notification(
@@ -1120,6 +1191,7 @@ def tool_executor(state: AgentState) -> Dict[str, Any]:
     shared_context: Dict[str, Any] = {
         "tool_title": tool_title,
         "tool_id": tool_id,
+        "deployment_id": state.get("deployment_id") or (deploy_tool_data or {}).get("deployment_id"),
         "user_id": user_id,
         "deploy_tool_data": deploy_tool_data,
         "webhook_data": webhook_data,
@@ -1128,17 +1200,15 @@ def tool_executor(state: AgentState) -> Dict[str, Any]:
         "user_details": user_details,
         "user_tool_data": user_tool_data,
         "input_data": input_data,
-        "google_auth_mode": state.get("google_auth_mode") or getattr(tool, "google_auth_mode", "none"),
+        "drive_file_mode": state.get("drive_file_mode") or (deploy_tool_data or {}).get("drive_file_mode"),
+        "google_auth_mode": state.get("drive_file_mode") or state.get("google_auth_mode") or getattr(tool, "google_auth_mode", "none"),
         "add_gmail_oauth_flag": state.get("add_gmail_oauth_flag", False) or getattr(tool, "add_gmail_oauth_flag", False),
         "google_products": state.get("google_products", []) or getattr(tool, "google_products", []),
         "tool": tool,
     }
 
-    AppLogger.step(
-        "Node 4: Tool Executor",
-        f"Sequentially executing {len(execution_plans)} execution plan(s) for '{tool_title}'...",
-        {"plans": [p.get("tool") for p in execution_plans]}
-    )
+    app_logger.blueInfo("Node 4 (Tool Executor): running %d execution plan(s) for '%s'", len(execution_plans), tool_title)
+    app_logger.redInfo("Node 4 plans", details={"plans": [p.get("tool") for p in execution_plans]})
 
     for plan in execution_plans:
         tool_name = plan.get("tool")
@@ -1156,20 +1226,21 @@ def tool_executor(state: AgentState) -> Dict[str, Any]:
                 or f"Item #{idx}"
             )
 
-            AppLogger.debug(
-                "Node 4: Tool Executor",
-                f"[{tool_name}] Executing item {idx}/{len(items)} (Ref: {item_ref}):",
-                details=item
+            app_logger.redInfo(
+                "Node 4 [%s] executing item %d/%d (Ref=%s)",
+                tool_name,
+                idx,
+                len(items),
+                item_ref,
+                details=item,
             )
 
             # 1. Schema & Required Field Validation on General Tool level
             is_valid, val_err = ToolCatalogManager.validate_tool_plan_item(tool_name, item)
             if not is_valid:
-                AppLogger.error(
-                    "Node 4: Tool Executor",
-                    f"Validation failed for tool '{tool_name}' on item '{item_ref}': {val_err}"
-                )
-                AppLogger.log_critical(
+                app_logger.blueError("Validation failed for tool '%s': %s", tool_name, val_err)
+                app_logger.redError("Validation failed for tool '%s' on item '%s': %s", tool_name, item_ref, val_err)
+                app_logger.log_critical(
                     message=f"Validation failed for tool '{tool_name}' on item '{item_ref}': {val_err}",
                     category="validation_error",
                     tool=tool,
@@ -1211,16 +1282,25 @@ def tool_executor(state: AgentState) -> Dict[str, Any]:
                     "result": item_res,
                 })
                 total_success_count += 1
-                AppLogger.debug("Node 4: Tool Executor", f"[{tool_name}] SUCCESS on {item_ref}")
+                app_logger.redInfo("Node 4 [%s] SUCCESS on %s", tool_name, item_ref)
 
             except Exception as item_err:
-                AppLogger.error(
-                    "Node 4: Tool Executor",
-                    f"Execution failed for tool '{tool_name}' on item '{item_ref}': {item_err}",
-                    exc=item_err
+                app_logger.blueError("Execution failed for tool '%s': %s", tool_name, item_err)
+                app_logger.redError(
+                    "Execution failed for tool '%s' on item '%s'",
+                    tool_name,
+                    item_ref,
+                    exc=item_err,
+                )
+                node_tool_executor_log.exception(
+                    item_err,
+                    f"Tool '{tool_name}' execution failed on item '{item_ref}'",
+                    executed_tool=tool_name,
+                    item_reference=str(item_ref),
+                    **_node_ctx(state),
                 )
                 error_cat = "email_error" if "email" in str(tool_name).lower() else ("api_error" if "api" in str(tool_name).lower() else "graph_execution")
-                AppLogger.log_critical(
+                app_logger.log_critical(
                     message=f"Execution failed for tool '{tool_name}' on item '{item_ref}': {item_err}",
                     category=error_cat,
                     exc=item_err,
@@ -1255,10 +1335,18 @@ def tool_executor(state: AgentState) -> Dict[str, Any]:
             "successful_items": plan_item_results,
         })
 
-    AppLogger.step(
-        "Node 4: Tool Executor",
-        f"Execution complete for '{tool_title}': {total_success_count} succeeded, {len(failed_items)} failed.",
-        {"total_success": total_success_count, "failed_count": len(failed_items)}
+    app_logger.blueInfo(
+        "Node 4 (Tool Executor) complete for '%s': %d succeeded, %d failed",
+        tool_title,
+        total_success_count,
+        len(failed_items),
+    )
+    node_tool_executor_log.info(
+        f"Tool Executor complete for '{tool_title}'",
+        succeeded_count=total_success_count,
+        failed_count=len(failed_items),
+        plans=[p.get("tool") for p in execution_plans],
+        **_node_ctx(state),
     )
 
     succeeded_details = [
@@ -1270,10 +1358,11 @@ def tool_executor(state: AgentState) -> Dict[str, Any]:
         {"tool": f.get("tool"), "item": f.get("item_reference"), "error": f.get("error_message")}
         for f in failed_items
     ]
-    AppLogger.debug(
-        "Node 4: Tool Executor",
-        f"Execution Item Breakdown ({total_success_count} succeeded, {len(failed_items)} failed):",
-        details={"succeeded_items": succeeded_details, "failed_items": failed_details}
+    app_logger.redInfo(
+        "Node 4 Execution Item Breakdown (%d succeeded, %d failed)",
+        total_success_count,
+        len(failed_items),
+        details={"succeeded_items": succeeded_details, "failed_items": failed_details},
     )
 
     # 3. Post-execution Alert Dispatch if any item failed
@@ -1284,10 +1373,8 @@ def tool_executor(state: AgentState) -> Dict[str, Any]:
             or deploy_tool_data.get("email")
             or getattr(settings, "DEFAULT_FROM_EMAIL", "")
         )
-        logger.warning(
-            "Tool '%s' executed with %d item failure(s). Dispatching alert email to %s and in-app notification.",
-            tool_title, len(failed_items), deployer_email
-        )
+        app_logger.blueInfo("Tool '%s' completed with %d failed item(s); sending failure alert", tool_title, len(failed_items))
+        app_logger.redInfo("Dispatching partial failure alert email to %s for '%s'", deployer_email, tool_title)
         NotificationService.broadcast_tool_execution_failure_alert(
             user_id=user_id,
             tool_title=tool_title,
@@ -1343,6 +1430,23 @@ def tool_executor(state: AgentState) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 # 4. Graph Construction and Workflow Runner
 # ---------------------------------------------------------------------------
+def _traced_node(node_name: str, node_fn):
+    """Wraps a LangGraph node in a Sentry span with user_id, tool_id, deployment_id."""
+    def _wrapped(state: AgentState):
+        ctx = _node_ctx(state)
+        set_sentry_trace_context(**ctx)
+        span_attrs = {"sentry.op": "ai.graph.node", "node": node_name}
+        if ctx.get("user_id"):
+            span_attrs["user_id"] = str(ctx["user_id"])
+        if ctx.get("tool_id") is not None:
+            span_attrs["tool_id"] = str(ctx["tool_id"])
+        if ctx.get("deployment_id") is not None:
+            span_attrs["deployment_id"] = str(ctx["deployment_id"])
+        with sentry_sdk.start_span(name=f"graph_node.{node_name}", attributes=span_attrs):
+            return node_fn(state)
+    return _wrapped
+
+
 def build_agent_graph(checkpointer: BaseCheckpointSaver):
     """
     Compiles StateGraph with sequential nodes:
@@ -1354,11 +1458,11 @@ def build_agent_graph(checkpointer: BaseCheckpointSaver):
     """
     workflow = StateGraph(AgentState)
 
-    workflow.add_node("tool_selector", tool_selector_node)
-    workflow.add_node("context_creator_node", context_creator_node)
-    workflow.add_node("tool_planner", tool_planner_node)
-    workflow.add_node("hitl_gatekeeper", hitl_gatekeeper)
-    workflow.add_node("tool_executor", tool_executor)
+    workflow.add_node("tool_selector", _traced_node("tool_selector", tool_selector_node))
+    workflow.add_node("context_creator_node", _traced_node("context_creator_node", context_creator_node))
+    workflow.add_node("tool_planner", _traced_node("tool_planner", tool_planner_node))
+    workflow.add_node("hitl_gatekeeper", _traced_node("hitl_gatekeeper", hitl_gatekeeper))
+    workflow.add_node("tool_executor", _traced_node("tool_executor", tool_executor))
 
     workflow.add_edge(START, "tool_selector")
     workflow.add_edge("tool_selector", "context_creator_node")
@@ -1404,6 +1508,7 @@ class GraphEngine:
         user_id: Optional[str] = None,
         thread_id: Optional[str] = None,
         *,
+        deployment_id: Optional[int] = None,
         deploy_tool_data: Optional[Dict[str, Any]] = None,
         webhook_data: Optional[Any] = None,
         deployer_data: Optional[Dict[str, Any]] = None,
@@ -1477,17 +1582,28 @@ class GraphEngine:
             input_data["documents"] = documents
 
 
-        AppLogger.info("Checking for documents",{
-            "documents": documents,
-            "user_id": eff_user_id,
-            "tool_id": tool_id,
-        })
+        app_logger.redInfo(
+            "GraphEngine checking documents",
+            details={
+                "documents": documents,
+                "user_id": eff_user_id,
+                "tool_id": tool_id,
+            },
+        )
+
+        resolved_deployment_id = deployment_id or (deploy_tool_data or {}).get("deployment_id")
+        set_sentry_trace_context(
+            user_id=eff_user_id,
+            tool_id=tool_id,
+            deployment_id=resolved_deployment_id,
+        )
 
         initial_state: AgentState = {
             "messages": [{"role": "user", "content": f"Run tool {tool_id}"}],
             "tool_id": tool_id,
             "tool_slug": tool.slug if tool else "",
             "user_id": eff_user_id,
+            "deployment_id": resolved_deployment_id,
             "thread_id": tid,
             "deploy_tool_data": deploy_tool_data,
             "webhook_data": webhook_data,
@@ -1509,7 +1625,9 @@ class GraphEngine:
             "error": None,
             "add_gmail_oauth_flag": getattr(tool, "add_gmail_oauth_flag", False) if tool else False,
             "google_products": getattr(tool, "google_products", []) if tool else [],
-            "google_auth_mode": (deploy_tool_data or {}).get("google_auth_mode") or (getattr(tool, "google_auth_mode", "none") if tool else "none"),
+            "drive_file_mode": (deploy_tool_data or {}).get("drive_file_mode"),
+            "google_auth_mode": (deploy_tool_data or {}).get("drive_file_mode") or (deploy_tool_data or {}).get("google_auth_mode") or (getattr(tool, "google_auth_mode", None) if tool else None) or "none",
+            "email_sender_ids": (deploy_tool_data or {}).get("email_sender_ids") or EmailService.get_sender_ids_payload(),
             "quarantined_assets_verified": False,
             "google_capability_context": None,
             "is_app_execution": is_app_execution,
@@ -1529,13 +1647,31 @@ class GraphEngine:
                 total_steps=4,
             )
 
-        AppLogger.step("GraphEngine", f"Starting execution for Tool #{tool_id} ('{tool_title}') | Thread: {tid}")
+        app_logger.blueInfo("GraphEngine starting execution for Tool #%s ('%s')", tool_id, tool_title)
+        app_logger.redInfo("GraphEngine Thread=%s", tid)
+        graph_log.info(
+            f"Starting GraphEngine execution for '{tool_title}'",
+            user_id=eff_user_id,
+            tool_id=tool_id,
+            deployment_id=resolved_deployment_id,
+            thread_id=tid,
+            is_app_execution=is_app_execution,
+        )
 
         try:
             output = app.invoke(initial_state, config=config)
         except Exception as exc:
-            AppLogger.error("GraphEngine", f"Graph invocation failed for Tool #{tool_id}: {exc}", exc=exc)
-            AppLogger.log_critical(
+            app_logger.blueError("Graph invocation failed for Tool #%s: %s", tool_id, exc)
+            app_logger.redError("Graph invocation failed for Tool #%s", tool_id, exc=exc)
+            graph_log.exception(
+                exc,
+                f"Graph invocation failed for '{tool_title}'",
+                user_id=eff_user_id,
+                tool_id=tool_id,
+                deployment_id=resolved_deployment_id,
+                thread_id=tid,
+            )
+            app_logger.log_critical(
                 message=f"Fatal exception during LangGraph invoke on '{tool_title}': {exc}",
                 category="graph_execution",
                 exc=exc,
@@ -1564,11 +1700,8 @@ class GraphEngine:
             approval_status = state_snapshot.values.get("approval_status", "pending")
 
             if requires_hitl and approval_status != "approved":
-                AppLogger.step(
-                    "GraphEngine",
-                    f"Execution paused awaiting Human-In-The-Loop approval (requires_hitl=True). Thread: {tid}",
-                    {"plans": state_snapshot.values.get("execution_plans", [])}
-                )
+                app_logger.blueInfo("GraphEngine paused awaiting HITL approval for Tool #%s", tool_id)
+                app_logger.redInfo("GraphEngine HITL paused thread=%s", tid, details={"plans": state_snapshot.values.get("execution_plans", [])})
                 return {
                     "status": "pending_human_approval",
                     "thread_id": tid,
@@ -1578,16 +1711,15 @@ class GraphEngine:
                 }
             else:
                 # HITL not required (or already approved): continue immediately to tool_executor!
-                AppLogger.step(
-                    "GraphEngine",
-                    f"HITL not required (requires_hitl=False). Proceeding to execute tool_executor... Thread: {tid}"
-                )
+                app_logger.blueInfo("GraphEngine HITL not required; executing tool_executor for Tool #%s", tool_id)
+                app_logger.redInfo("GraphEngine continuing to tool_executor thread=%s", tid)
                 try:
                     close_old_connections()
                     output = app.invoke(None, config=config)
                 except Exception as exc:
-                    AppLogger.error("GraphEngine", f"tool_executor resumption failed for Tool #{tool_id}: {exc}", exc=exc)
-                    AppLogger.log_critical(
+                    app_logger.blueError("tool_executor resumption failed for Tool #%s: %s", tool_id, exc)
+                    app_logger.redError("tool_executor resumption failed for Tool #%s", tool_id, exc=exc)
+                    app_logger.log_critical(
                         message=f"Fatal exception during tool_executor execution on '{tool_title}': {exc}",
                         category="graph_execution",
                         exc=exc,
@@ -1607,8 +1739,8 @@ class GraphEngine:
                     }
 
         if output.get("error"):
-            AppLogger.error("GraphEngine", f"Execution returned error for Tool #{tool_id}: {output['error']}")
-            AppLogger.log_critical(
+            app_logger.blueError("GraphEngine execution returned error for Tool #%s: %s", tool_id, output['error'])
+            app_logger.log_critical(
                 message=f"Agent workflow error returned on '{tool_title}': {output['error']}",
                 category="graph_execution",
                 tool=tool,
@@ -1626,7 +1758,15 @@ class GraphEngine:
                 "error": output["error"],
             }
 
-        AppLogger.step("GraphEngine", f"Execution COMPLETED successfully. Thread: {tid}")
+        app_logger.blueInfo("GraphEngine execution COMPLETED successfully for Tool #%s", tool_id)
+        app_logger.redInfo("GraphEngine completed Thread=%s", tid)
+        graph_log.info(
+            f"GraphEngine execution COMPLETED for '{tool_title}'",
+            user_id=eff_user_id,
+            tool_id=tool_id,
+            deployment_id=resolved_deployment_id,
+            thread_id=tid,
+        )
 
         return {
             "status": "completed",
@@ -1645,7 +1785,8 @@ class GraphEngine:
 
         state_snapshot = app.get_state(config)
         if not state_snapshot.values:
-            AppLogger.error("GraphEngine", f"No active or interrupted state found for thread_id {thread_id}")
+            app_logger.blueError("GraphEngine resume_flow: no active or interrupted state found")
+            app_logger.redError("GraphEngine resume_flow missing state for thread_id=%s", thread_id)
             return {
                 "status": "error",
                 "message": f"No active or interrupted state found for thread_id {thread_id}",
@@ -1653,7 +1794,15 @@ class GraphEngine:
 
         decision_clean = decision.lower().strip()
         hitl_resp_val = feedback.strip() if (feedback and feedback.strip()) else ("approved" if decision_clean in ["approve", "approved"] else "rejected")
-        AppLogger.step("GraphEngine", f"Resuming workflow for thread {thread_id} with decision: '{decision_clean}', feedback present: {bool(feedback)}")
+        snap_ctx = _node_ctx(state_snapshot.values)
+        set_sentry_trace_context(**snap_ctx)
+        app_logger.blueInfo("GraphEngine resuming workflow with decision '%s'", decision_clean)
+        app_logger.redInfo("GraphEngine resume_flow thread=%s feedback=%s", thread_id, bool(feedback))
+        graph_log.info(
+            f"Resuming workflow with decision '{decision_clean}'",
+            feedback_present=bool(feedback),
+            **snap_ctx,
+        )
 
         def _persist_job_state(new_status: str, result_val: Any = None, err_val: str = None):
             jobs = WebhookEventJob.objects.filter(thread_id=thread_id)
@@ -1723,9 +1872,11 @@ Return ONLY valid JSON matching this schema:
                         }
                     if isinstance(data.get("execution_plans"), list) and len(data["execution_plans"]) > 0:
                         effective_plans = data["execution_plans"]
-                        AppLogger.step("GraphEngine", f"Execution plans refined successfully via user feedback for thread {thread_id}")
+                        app_logger.blueInfo("GraphEngine refined execution plans via user feedback")
+                        app_logger.redInfo("Refined plans for thread=%s", thread_id)
                 except Exception as ref_err:
-                    logger.warning("Feedback plan refinement failed, proceeding with original plans: %s", ref_err)
+                    app_logger.blueError("Feedback plan refinement failed; proceeding with original plans: %s", ref_err)
+                    app_logger.redError("Feedback plan refinement error trace", exc=ref_err)
 
             app.update_state(config, {
                 "approval_status": "approved",
@@ -1735,7 +1886,9 @@ Return ONLY valid JSON matching this schema:
             try:
                 close_old_connections()
                 resumed_output = app.invoke(None, config=config)
-                AppLogger.step("GraphEngine", f"Resumed execution completed successfully for thread {thread_id}")
+                app_logger.blueInfo("GraphEngine resumed execution completed successfully")
+                app_logger.redInfo("GraphEngine resumed execution completed for thread %s", thread_id)
+                graph_log.info("Resumed execution completed", **snap_ctx)
 
                 # Update associated WebhookEventJob with hitl_response and result
                 _persist_job_state(
@@ -1750,8 +1903,10 @@ Return ONLY valid JSON matching this schema:
                     "result": resumed_output.get("execution_result"),
                 }
             except Exception as exc:
-                AppLogger.error("GraphEngine", f"Resumed execution failed for thread {thread_id}: {exc}", exc=exc)
-                AppLogger.log_critical(
+                app_logger.blueError("GraphEngine resumed execution failed: %s", exc)
+                app_logger.redError("GraphEngine resumed execution failed for thread %s", thread_id, exc=exc)
+                graph_log.exception(exc, "Resumed execution failed", decision=decision_clean, **snap_ctx)
+                app_logger.log_critical(
                     message=f"Fatal exception during resume_flow on thread {thread_id}: {exc}",
                     category="graph_execution",
                     exc=exc,
@@ -1772,7 +1927,8 @@ Return ONLY valid JSON matching this schema:
                 new_status='failed',
                 err_val="Execution was successfully rejected and will not run."
             )
-            AppLogger.step("GraphEngine", f"Workflow execution rejected for thread {thread_id}")
+            app_logger.blueInfo("GraphEngine workflow execution rejected")
+            app_logger.redInfo("GraphEngine workflow execution rejected for thread %s", thread_id)
             return {
                 "status": "rejected",
                 "thread_id": thread_id,

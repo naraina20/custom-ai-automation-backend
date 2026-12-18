@@ -1,4 +1,3 @@
-import logging
 from typing import Optional, Tuple
 from rest_framework import status
 from rest_framework.exceptions import AuthenticationFailed, NotFound, PermissionDenied, ValidationError
@@ -6,6 +5,7 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from core.logger import app_logger, sheets_view_log
 from tools.models import SharedUserAsset
 from tools.oauth_constants import PROVIDER_GOOGLE
 from tools.services.oauth_service import OAuthService
@@ -19,8 +19,6 @@ from tools.services.sheets_service import (
     get_sheets_info,
     write_values,
 )
-
-logger = logging.getLogger(__name__)
 
 
 def resolve_asset_and_token(request, file_id: str) -> Tuple[SharedUserAsset, str, str]:
@@ -99,7 +97,9 @@ class SheetsInfoView(APIView):
         except GoogleSheetsError as exc:
             return Response({"error": exc.message}, status=status.HTTP_400_BAD_REQUEST)
         except Exception as exc:
-            logger.error("Error fetching sheets info for file_id %s: %s", file_id, str(exc), exc_info=True)
+            app_logger.blueError("Error fetching sheets info: %s", str(exc))
+            app_logger.redError("Error fetching sheets info for file_id %s", file_id, exc=exc)
+            sheets_view_log.exception(exc, "Error fetching sheets info", file_id=file_id, user_id=locals().get("user_id"))
             return Response({"error": f"Internal server error: {str(exc)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
@@ -147,7 +147,9 @@ class SheetsSampleView(APIView):
         except GoogleSheetsError as exc:
             return Response({"error": exc.message}, status=status.HTTP_400_BAD_REQUEST)
         except Exception as exc:
-            logger.error("Error fetching sheet sample for file_id %s: %s", file_id, str(exc), exc_info=True)
+            app_logger.blueError("Error fetching sheet sample: %s", str(exc))
+            app_logger.redError("Error fetching sheet sample for file_id %s", file_id, exc=exc)
+            sheets_view_log.exception(exc, "Error fetching sheet sample", file_id=file_id, user_id=locals().get("user_id"))
             return Response({"error": f"Internal server error: {str(exc)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
@@ -211,7 +213,9 @@ class SheetsGenerateView(APIView):
         except GoogleSheetsError as exc:
             return Response({"error": exc.message}, status=status.HTTP_400_BAD_REQUEST)
         except Exception as exc:
-            logger.error("Error generating sheet preview for file_id %s: %s", file_id, str(exc), exc_info=True)
+            app_logger.blueError("Error generating sheet preview: %s", str(exc))
+            app_logger.redError("Error generating sheet preview for file_id %s", file_id, exc=exc)
+            sheets_view_log.exception(exc, "Error generating sheet preview", file_id=file_id, user_id=locals().get("user_id"))
             return Response({"error": f"Internal server error: {str(exc)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
@@ -258,9 +262,16 @@ class SheetsWriteView(APIView):
             else:
                 start_row = int(proposed_start_row)
                 if start_row <= confirmed_last_row:
-                    logger.warning(
+                    app_logger.redInfo(
                         "Proposed start_row %d is <= confirmed_last_row %d. Advancing to %d to avoid data overwrite.",
                         start_row, confirmed_last_row, confirmed_last_row + 1
+                    )
+                    sheets_view_log.warning(
+                        "Advancing start_row to avoid overwrite",
+                        user_id=user_id,
+                        file_id=file_id,
+                        proposed_start_row=start_row,
+                        confirmed_last_row=confirmed_last_row,
                     )
                     start_row = confirmed_last_row + 1
 
@@ -286,5 +297,7 @@ class SheetsWriteView(APIView):
         except GoogleSheetsError as exc:
             return Response({"error": exc.message}, status=status.HTTP_400_BAD_REQUEST)
         except Exception as exc:
-            logger.error("Error writing to sheet for file_id %s: %s", file_id, str(exc), exc_info=True)
+            app_logger.blueError("Error writing to sheet: %s", str(exc))
+            app_logger.redError("Error writing to sheet for file_id %s", file_id, exc=exc)
+            sheets_view_log.exception(exc, "Error writing to sheet", file_id=file_id, user_id=locals().get("user_id"))
             return Response({"error": f"Internal server error: {str(exc)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)

@@ -2,13 +2,10 @@ import os
 import re
 import uuid
 import base64
-import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 from django.conf import settings
-from tools.services.app_logger import AppLogger
-
-logger = logging.getLogger(__name__)
+from core.logger import app_logger, file_upload_log
 
 IMAGE_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tiff', '.gif', '.svg'}
 PDF_EXTENSIONS = {'.pdf'}
@@ -77,10 +74,14 @@ class FileUploadService:
                     destination.write(chunk)
 
             abs_path = str(target_path.resolve())
-            AppLogger.debug("FileUploadService", f"Saved uploaded file '{raw_name}' to: {abs_path}")
+            app_logger.blueInfo("FileUploadService: saved uploaded file")
+            app_logger.redInfo("FileUploadService saved '%s' to: %s", raw_name, abs_path)
+            file_upload_log.info("Saved uploaded file", user_id=user_id, filename=raw_name)
             return abs_path
         except Exception as exc:
-            logger.error("Failed to save uploaded file: %s", exc, exc_info=True)
+            app_logger.blueError("Failed to save uploaded file: %s", exc)
+            app_logger.redError("Failed to save uploaded file trace", exc=exc)
+            file_upload_log.exception(exc, "Failed to save uploaded file", user_id=user_id, filename=raw_name)
             raise ValueError(f"Failed to store uploaded file: {str(exc)}")
 
     @classmethod
@@ -126,10 +127,12 @@ class FileUploadService:
             with open(target_path, 'wb') as f:
                 f.write(file_bytes)
             abs_path = str(target_path.resolve())
-            AppLogger.debug("FileUploadService", f"Decoded and saved base64 file to: {abs_path}")
+            app_logger.blueInfo("FileUploadService: decoded and saved base64 file")
+            app_logger.redInfo("FileUploadService saved base64 file to: %s", abs_path)
             return abs_path
         except Exception as exc:
-            logger.error("Failed to write base64 file to disk: %s", exc, exc_info=True)
+            app_logger.blueError("Failed to write base64 file to disk: %s", exc)
+            app_logger.redError("Failed to write base64 file trace", exc=exc)
             raise ValueError(f"Failed to save base64 file: {str(exc)}")
 
     @classmethod
@@ -271,10 +274,12 @@ class FileUploadService:
         input_data["documents"] = documents
         if documents:
             total_count = sum(len(v) if isinstance(v, list) else 1 for v in documents.values())
-            AppLogger.step(
-                "FileUploadService",
-                f"Processed {total_count} input document(s) across {len(documents)} field(s) for '{getattr(tool, 'title', 'Tool')}': "
-                f"{list(documents.keys())}"
+            app_logger.blueInfo("FileUploadService: processed %s input document(s)", total_count)
+            app_logger.redInfo(
+                "FileUploadService processed %s document(s) across fields %s for '%s'",
+                total_count,
+                list(documents.keys()),
+                getattr(tool, 'title', 'Tool'),
             )
         return documents
 
@@ -321,10 +326,12 @@ class FileUploadService:
             path_obj = Path(file_path)
             if path_obj.exists() and path_obj.is_file():
                 path_obj.unlink()
-                AppLogger.debug("FileUploadService", f"Successfully deleted temporary file: {file_path}")
+                app_logger.redInfo("FileUploadService deleted temporary file: %s", file_path)
                 return True
         except Exception as exc:
-            logger.warning("Could not delete temporary file '%s': %s", file_path, exc)
+            app_logger.blueError("Could not delete temporary file: %s", exc)
+            app_logger.redError("Could not delete temporary file '%s'", file_path, exc=exc)
+            file_upload_log.exception(exc, "Could not delete temporary file")
             return False
 
         return False

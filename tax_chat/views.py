@@ -1,4 +1,3 @@
-import logging
 import uuid
 from rest_framework import status
 from rest_framework.views import APIView
@@ -8,10 +7,9 @@ from rest_framework import serializers
 from django.conf import settings
 from django.utils import timezone
 
+from core.logger import app_logger, tax_chat_view_log
 from tools.services.llm_router import LLMRouter
 from .models import TaxChatSession, TaxChatMessage
-
-logger = logging.getLogger(__name__)
 
 
 def get_indian_tax_system_prompt() -> str:
@@ -197,7 +195,15 @@ class TaxChatView(APIView):
             )
 
         except Exception as exc:
-            logger.error("Tax chat completion error: %s", str(exc), exc_info=True)
+            app_logger.blueError("Tax chat completion error: %s", str(exc))
+            app_logger.redError("Tax chat completion error trace", exc=exc)
+            tax_chat_view_log.exception(
+                exc,
+                "Tax chat completion error",
+                user_id=user_id,
+                session_id=str(session.session_id),
+                provider=target_provider,
+            )
             return Response(
                 {
                     "error": f"Failed to retrieve tax guidance: {str(exc)}",

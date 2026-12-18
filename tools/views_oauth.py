@@ -1,5 +1,4 @@
 import json
-import logging
 from urllib.parse import urlencode
 from datetime import timedelta
 import requests
@@ -11,6 +10,7 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from core.logger import app_logger, oauth_view_log
 from .models import UserOAuthToken
 from .services.oauth_service import OAuthService
 from .oauth_constants import (
@@ -37,8 +37,6 @@ from .oauth_constants import (
     GOOGLE_OAUTH_LOCAL_STORAGE_KEY,
     DEFAULT_FRONTEND_ORIGIN,
 )
-
-logger = logging.getLogger(__name__)
 
 
 class GoogleOAuthInitView(APIView):
@@ -119,7 +117,9 @@ class GoogleOAuthCallbackView(APIView):
         error = request.query_params.get('error')
 
         if error:
-            logger.warning("Google OAuth error from consent screen: %s", error)
+            app_logger.blueError("Google OAuth error from consent screen: %s", error)
+            app_logger.redInfo("Google OAuth consent error details", details={"error": error})
+            oauth_view_log.error("Google OAuth error from consent screen", error=error)
             return self._render_html_response(
                 success=False,
                 title="Authorization Cancelled",
@@ -161,7 +161,9 @@ class GoogleOAuthCallbackView(APIView):
         try:
             resp = requests.post(GOOGLE_TOKEN_URL, data=token_payload, timeout=DEFAULT_TOKEN_REQUEST_TIMEOUT)
             if resp.status_code != 200:
-                logger.error("Failed to exchange Google OAuth code: %s", resp.text)
+                app_logger.blueError("Failed to exchange Google OAuth code (HTTP %s)", resp.status_code)
+                app_logger.redError("Failed to exchange Google OAuth code: %s", resp.text)
+                oauth_view_log.error("Failed to exchange Google OAuth code", user_id=user_id, status_code=resp.status_code)
                 return self._render_html_response(
                     success=False,
                     title="Token Exchange Failed",
@@ -187,7 +189,9 @@ class GoogleOAuthCallbackView(APIView):
                     info = userinfo_resp.json()
                     account_email = info.get("email", "")
             except Exception as e:
-                logger.warning("Could not fetch Google userinfo email: %s", str(e))
+                app_logger.blueError("Could not fetch Google userinfo email: %s", str(e))
+                app_logger.redError("Google userinfo fetch trace", exc=e)
+                oauth_view_log.exception(e, "Could not fetch Google userinfo email", user_id=user_id)
 
             # Store in UserOAuthToken table
             token_defaults = {
@@ -204,7 +208,9 @@ class GoogleOAuthCallbackView(APIView):
                 defaults=token_defaults
             )
 
-            logger.info("Successfully saved Google OAuth token for user '%s' (%s)", token_rec.user_id, account_email)
+            app_logger.blueInfo("Successfully saved Google OAuth token")
+            app_logger.redInfo("Saved Google OAuth token for user '%s' (%s)", token_rec.user_id, account_email)
+            oauth_view_log.info("Saved Google OAuth token via callback", user_id=token_rec.user_id, account_email=account_email)
 
 
 
@@ -217,7 +223,9 @@ class GoogleOAuthCallbackView(APIView):
             )
 
         except Exception as exc:
-            logger.error("Exception during Google OAuth callback: %s", str(exc), exc_info=True)
+            app_logger.blueError("Exception during Google OAuth callback: %s", str(exc))
+            app_logger.redError("Google OAuth callback exception trace", exc=exc)
+            oauth_view_log.exception(exc, "Exception during Google OAuth callback", user_id=user_id)
             return self._render_html_response(
                 success=False,
                 title="Authorization Exception",
@@ -426,12 +434,14 @@ class GoogleOAuthCodeExchangeView(APIView):
             "grant_type": OAUTH_GRANT_TYPE_AUTHORIZATION_CODE,
             "redirect_uri": redirect_uri,
         }
-        print(f"token_payload ===> : {token_payload}")
+        app_logger.redInfo("GIS OAuth token exchange payload", details={"redirect_uri": redirect_uri, "grant_type": token_payload["grant_type"]})
 
         try:
             resp = requests.post(GOOGLE_TOKEN_URL, data=token_payload, timeout=DEFAULT_TOKEN_REQUEST_TIMEOUT)
             if resp.status_code != 200:
-                logger.error("Failed to exchange GIS Google OAuth code: %s", resp.text)
+                app_logger.blueError("Failed to exchange GIS Google OAuth code (HTTP %s)", resp.status_code)
+                app_logger.redError("Failed to exchange GIS Google OAuth code: %s", resp.text)
+                oauth_view_log.error("Failed to exchange GIS Google OAuth code", user_id=user_id, status_code=resp.status_code)
                 return Response(
                     {"error": "Google token exchange failed.", "details": resp.text},
                     status=status.HTTP_400_BAD_REQUEST
@@ -453,7 +463,9 @@ class GoogleOAuthCodeExchangeView(APIView):
                     info = userinfo_resp.json()
                     account_email = info.get("email", "")
             except Exception as e:
-                logger.warning("Could not fetch Google userinfo email: %s", str(e))
+                app_logger.blueError("Could not fetch Google userinfo email: %s", str(e))
+                app_logger.redError("Google userinfo fetch trace", exc=e)
+                oauth_view_log.exception(e, "Could not fetch Google userinfo email (GIS)", user_id=user_id)
 
             effective_user_id = user_id or account_email or DEFAULT_USER_ID
 
@@ -471,7 +483,9 @@ class GoogleOAuthCodeExchangeView(APIView):
                 defaults=token_defaults
             )
 
-            logger.info("Successfully saved Google OAuth credentials for user '%s' (%s) via GIS code exchange", token_rec.user_id, account_email)
+            app_logger.blueInfo("Successfully saved Google OAuth credentials via GIS code exchange")
+            app_logger.redInfo("Saved GIS Google OAuth credentials for user '%s' (%s)", token_rec.user_id, account_email)
+            oauth_view_log.info("Saved Google OAuth credentials via GIS", user_id=token_rec.user_id, account_email=account_email)
 
             # Sync and retrieve granted scopes and products
             is_active, verified_email, granted_scopes, err = OAuthService.verify_and_sync_google_token(token_rec)
@@ -508,7 +522,9 @@ class GoogleOAuthCodeExchangeView(APIView):
             }, status=status.HTTP_200_OK)
 
         except Exception as exc:
-            logger.error("Exception during GIS Google OAuth code exchange: %s", str(exc), exc_info=True)
+            app_logger.blueError("Exception during GIS Google OAuth code exchange: %s", str(exc))
+            app_logger.redError("GIS Google OAuth code exchange exception trace", exc=exc)
+            oauth_view_log.exception(exc, "Exception during GIS Google OAuth code exchange", user_id=locals().get("user_id"))
             return Response(
                 {"error": f"Internal server error during Google authorization exchange: {str(exc)}"},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR
@@ -553,7 +569,9 @@ class GoogleOAuthStatusView(APIView):
         is_active, verified_email, granted_scopes, err = OAuthService.verify_and_sync_google_token(token_rec)
 
         if not is_active:
-            logger.info("Google OAuth grant revoked for user '%s'. DB record purged. Reason: %s", user_id, err)
+            app_logger.blueInfo("Google OAuth grant revoked; local token purged")
+            app_logger.redInfo("Google OAuth grant revoked for user '%s'. Reason: %s", user_id, err)
+            oauth_view_log.warning("Google OAuth grant revoked; local token purged", user_id=user_id, reason=err)
             return Response({
                 "connected": False,
                 "provider": PROVIDER_GOOGLE,
