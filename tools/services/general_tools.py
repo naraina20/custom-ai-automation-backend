@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 from pathlib import Path
 from django.conf import settings
 from django.core.mail import EmailMessage, EmailMultiAlternatives
-from core.logger import app_logger
+from core.logger import app_logger, general_tools_log
 from tools.services.email_service import EmailService
 from tools.services.image_service import FileUploadService, ImageUploadService
 
@@ -250,6 +250,7 @@ class ImageExtractorTool:
             except Exception as e:
                 app_logger.blueError("RapidOCR initialization warning: %s", e)
                 app_logger.redError("RapidOCR initialization trace", exc=e)
+                general_tools_log.exception(e, "RapidOCR initialization warning")
         return cls._engine
 
     @classmethod
@@ -508,6 +509,7 @@ class EmailSenderTool:
         except Exception as exc:
             app_logger.blueError("Failed to send email via Brevo SMTP: %s", str(exc))
             app_logger.redError("Failed to deliver email to %s", recipients, exc=exc)
+            general_tools_log.exception(exc, "EmailSenderTool failed to send email", from_email=sender, subject=subject)
             raise GeneralToolsError(f"Email delivery failed: {str(exc)}")
 
     @classmethod
@@ -521,6 +523,7 @@ class EmailSenderTool:
         attachments = item.get("attachments")
         from_email = item.get("from_email") or item.get("sender") or item.get("sender_email")
 
+        ctx = context or {}
         send_res = cls.send(
             to_email=to_email,
             subject=subject,
@@ -528,6 +531,14 @@ class EmailSenderTool:
             html_body=html_body,
             attachments=attachments,
             from_email=from_email,
+        )
+        general_tools_log.info(
+            "EmailSenderTool executed plan item",
+            user_id=ctx.get("user_id"),
+            tool_id=ctx.get("tool_id"),
+            deployment_id=ctx.get("deployment_id"),
+            from_email=send_res.get("sender"),
+            subject=subject,
         )
 
         # Cleanup temporary files attached to the email
@@ -601,6 +612,7 @@ class ApiCallerTool:
         except Exception as exc:
             app_logger.blueError("ApiCallerTool: API call failed: %s", exc)
             app_logger.redError("ApiCallerTool failed for '%s'", url, exc=exc)
+            general_tools_log.exception(exc, "ApiCallerTool failed", method=clean_method, url=url)
             raise GeneralToolsError(f"API call to '{url}' failed: {str(exc)}")
 
     @classmethod
@@ -611,12 +623,22 @@ class ApiCallerTool:
         headers = item.get("headers")
         json_data = item.get("json_data")
         params = item.get("params")
+        ctx = context or {}
         api_res = cls.execute(
             url=url,
             method=method,
             headers=headers,
             json_data=json_data,
             params=params,
+        )
+        general_tools_log.info(
+            "ApiCallerTool executed plan item",
+            user_id=ctx.get("user_id"),
+            tool_id=ctx.get("tool_id"),
+            deployment_id=ctx.get("deployment_id"),
+            method=method,
+            url=url,
+            status_code=api_res.get("status_code"),
         )
         if not api_res.get("is_ok", True):
             status_code = api_res.get("status_code")
@@ -1370,6 +1392,7 @@ Return ONLY a valid JSON object matching this exact schema:
             except Exception as mail_err:
                 app_logger.blueError("Could not dispatch escalation email: %s", str(mail_err))
                 app_logger.redError("Escalation email dispatch error trace", exc=mail_err)
+                general_tools_log.exception(mail_err, "Could not dispatch escalation email")
 
             return {
                 "is_supported": False,

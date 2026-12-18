@@ -28,7 +28,7 @@ from .schemas import (
     SUPPORTED_TOOL_FORMAT_STR,
     UNSUPPORTED_FALLBACK_FORMAT_STR,
 )
-from core.logger import app_logger
+from core.logger import app_logger, tools_view_log
 
 
 def build_schema_generator_system_prompt() -> str:
@@ -47,6 +47,7 @@ def build_schema_generator_system_prompt() -> str:
     except Exception as exc:
         app_logger.blueError("Could not load capabilities from database: %s", exc)
         app_logger.redError("Database capabilities query error", exc=exc)
+        tools_view_log.exception(exc, "Could not load capabilities from database")
         caps_text = "Gmail (gmail.send only), Calendar (v3), Docs (v1), Drive (v3), Forms (v1), Meet (v1), Sheets (v4)."
 
     company_name = getattr(settings, 'COMPANY_NAME', 'BodhixTech')
@@ -163,6 +164,11 @@ class ImproveDescriptionView(APIView):
         except Exception as exc:
             app_logger.blueError("Failed to improve description: %s", str(exc))
             app_logger.redError("Failed to improve description trace", exc=exc)
+            tools_view_log.exception(
+                exc,
+                "Failed to improve description",
+                user_id=getattr(request.user, 'user_id', None),
+            )
             return Response(
                 {"error": f"Failed to improve description: {str(exc)}"},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR
@@ -194,10 +200,20 @@ class ExtractToolTasksView(APIView):
                 feedback=feedback,
                 current_tasks=current_tasks,
             )
+            tools_view_log.info(
+                "Extracted tool tasks",
+                user_id=getattr(request.user, 'user_id', None),
+                task_count=len(result.get("tasks") or []) if isinstance(result, dict) else None,
+            )
             return Response(result, status=status.HTTP_200_OK)
         except Exception as exc:
             app_logger.blueError("Task extraction failed via LLM: %s", exc)
             app_logger.redError("Task extraction LLM error trace", exc=exc)
+            tools_view_log.exception(
+                exc,
+                "Task extraction failed via LLM",
+                user_id=getattr(request.user, 'user_id', None),
+            )
             return Response(
                 {"error": f"AI task extraction failed: {str(exc)}"},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR
@@ -251,6 +267,12 @@ class GenerateSchemaView(APIView):
                 used_model,
                 used_provider,
             )
+            tools_view_log.info(
+                "Generated tool schema",
+                user_id=getattr(request.user, 'user_id', None),
+                model=used_model,
+                provider=used_provider,
+            )
 
             # Ensure expected default keys are present in generated_data
             if not isinstance(generated_data, dict):
@@ -279,6 +301,12 @@ class GenerateSchemaView(APIView):
         except Exception as exc:
             app_logger.blueError("Schema generation failed: %s", str(exc))
             app_logger.redError("Schema generation error trace", exc=exc)
+            tools_view_log.exception(
+                exc,
+                "Schema generation failed",
+                user_id=getattr(request.user, 'user_id', None),
+                provider=target_provider,
+            )
             return Response(
                 {"error": f"Failed to generate tool schema: {str(exc)}"},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR
@@ -430,6 +458,12 @@ class CreateToolView(APIView):
         serializer = CustomToolSerializer(data=data, context={'request': request})
         serializer.is_valid(raise_exception=True)
         tool = serializer.save()
+        tools_view_log.info(
+            "Created custom tool",
+            user_id=author_id or getattr(request.user, 'user_id', None),
+            tool_id=tool.id,
+            slug=tool.slug,
+        )
         return Response(
             CustomToolSerializer(tool, context={'request': request}).data,
             status=status.HTTP_201_CREATED
@@ -579,6 +613,7 @@ class UploadImageView(APIView):
         except Exception as exc:
             app_logger.blueError("Failed to upload image: %s", exc)
             app_logger.redError("Image upload failure trace", exc=exc)
+            tools_view_log.exception(exc, "Failed to upload image", user_id=user_id, filename=uploaded_file.name)
             return Response(
                 {"error": f"Failed to upload image: {str(exc)}"},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR

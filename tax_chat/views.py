@@ -7,7 +7,7 @@ from rest_framework import serializers
 from django.conf import settings
 from django.utils import timezone
 
-from core.logger import app_logger
+from core.logger import app_logger, tax_chat_view_log
 from tools.services.llm_router import LLMRouter
 from .models import TaxChatSession, TaxChatMessage
 
@@ -197,6 +197,13 @@ class TaxChatView(APIView):
         except Exception as exc:
             app_logger.blueError("Tax chat completion error: %s", str(exc))
             app_logger.redError("Tax chat completion error trace", exc=exc)
+            tax_chat_view_log.exception(
+                exc,
+                "Tax chat completion error",
+                user_id=user_id,
+                session_id=str(session.session_id),
+                provider=target_provider,
+            )
             return Response(
                 {
                     "error": f"Failed to retrieve tax guidance: {str(exc)}",

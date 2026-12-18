@@ -5,7 +5,7 @@ import base64
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 from django.conf import settings
-from core.logger import app_logger
+from core.logger import app_logger, file_upload_log
 
 IMAGE_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tiff', '.gif', '.svg'}
 PDF_EXTENSIONS = {'.pdf'}
@@ -76,10 +76,12 @@ class FileUploadService:
             abs_path = str(target_path.resolve())
             app_logger.blueInfo("FileUploadService: saved uploaded file")
             app_logger.redInfo("FileUploadService saved '%s' to: %s", raw_name, abs_path)
+            file_upload_log.info("Saved uploaded file", user_id=user_id, filename=raw_name)
             return abs_path
         except Exception as exc:
             app_logger.blueError("Failed to save uploaded file: %s", exc)
             app_logger.redError("Failed to save uploaded file trace", exc=exc)
+            file_upload_log.exception(exc, "Failed to save uploaded file", user_id=user_id, filename=raw_name)
             raise ValueError(f"Failed to store uploaded file: {str(exc)}")
 
     @classmethod
@@ -329,6 +331,7 @@ class FileUploadService:
         except Exception as exc:
             app_logger.blueError("Could not delete temporary file: %s", exc)
             app_logger.redError("Could not delete temporary file '%s'", file_path, exc=exc)
+            file_upload_log.exception(exc, "Could not delete temporary file")
             return False
 
         return False

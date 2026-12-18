@@ -22,6 +22,7 @@ from langgraph.checkpoint.base import (
     CheckpointTuple,
 )
 from langgraph.graph import END, START, StateGraph
+import sentry_sdk
 
 from tools.models import (
     CustomTool,
@@ -45,7 +46,16 @@ from tools.services.general_tools import (
     ToolCatalogManager,
     GeneralToolsError,
 )
-from core.logger import app_logger
+from core.logger import (
+    app_logger,
+    graph_log,
+    set_sentry_trace_context,
+    node_tool_selector_log,
+    node_context_creator_log,
+    node_tool_planner_log,
+    node_hitl_gatekeeper_log,
+    node_tool_executor_log,
+)
 from tools.services.llm_router import LLMRouter
 from tools.services.image_service import FileUploadService, ImageUploadService
 from tools.schemas import CONTEXT_CREATOR_FORMAT_STR
@@ -315,6 +325,7 @@ class AgentState(TypedDict):
     tool_id: int
     tool_slug: str
     user_id: str
+    deployment_id: Optional[int]
     thread_id: Optional[str]
 
     # Standardized 4 data fields with exact user names & descriptions
@@ -359,6 +370,18 @@ class AgentState(TypedDict):
 # ---------------------------------------------------------------------------
 # 3. LangGraph Graph Nodes
 # ---------------------------------------------------------------------------
+def _node_ctx(state: AgentState) -> Dict[str, Any]:
+    """Extract canonical Sentry filter fields from AgentState for every graph node."""
+    deploy_data = state.get("deploy_tool_data") or state.get("user_tool_data") or {}
+    deployer = state.get("deployer_data") or state.get("user_details") or {}
+    return {
+        "user_id": state.get("user_id") or deployer.get("user_id") or "",
+        "tool_id": state.get("tool_id"),
+        "deployment_id": state.get("deployment_id") or deploy_data.get("deployment_id"),
+        "thread_id": state.get("thread_id") or "",
+    }
+
+
 def tool_selector_node(state: AgentState) -> Dict[str, Any]:
     """
     Node 1 (Tool Selector):
@@ -436,6 +459,12 @@ def tool_selector_node(state: AgentState) -> Dict[str, Any]:
 
     app_logger.blueInfo("Node 1: Selected general tools for '%s': %s", tool.title, selected_tools)
     app_logger.redInfo("Node 1 Tool Selector reason", details={"selected_tools": selected_tools, "reason": decision.get("reason", "")})
+    node_tool_selector_log.info(
+        f"Selected general tools for '{tool.title}'",
+        selected_tools=selected_tools,
+        reason=decision.get("reason", ""),
+        **_node_ctx(state),
+    )
 
     out_payload = {
         "tool_slug": tool.slug,
@@ -582,6 +611,7 @@ def context_creator_node(state: AgentState) -> Dict[str, Any]:
         )
     else:
         app_logger.blueInfo("Node 2 (Context Creator): No input files detected")
+        node_context_creator_log.info("No input files detected", **_node_ctx(state))
         return {
             "extracted_context": "",
             "email_attachments": [],
@@ -643,6 +673,7 @@ Return ONLY a valid JSON object matching this exact schema:
     except Exception as llm_err:
         app_logger.blueError("Context Creator LLM reasoning error: %s; defaulting to extraction", llm_err)
         app_logger.redError("Context Creator LLM error trace", exc=llm_err)
+        node_context_creator_log.exception(llm_err, "Context Creator LLM reasoning error; defaulting to extraction", **_node_ctx(state))
         decision_data = {
             "extraction": docs_summary,
             "email_attach": [],
@@ -702,6 +733,7 @@ Return ONLY a valid JSON object matching this exact schema:
         except Exception as ex_err:
             app_logger.blueError("Document extraction error: %s", ex_err)
             app_logger.redError("Extraction error for '%s'", f_path, exc=ex_err)
+            node_context_creator_log.exception(ex_err, "Document extraction error", file_name=f_name, file_type=f_type, **_node_ctx(state))
             extracted_text = f"[Extraction error: {ex_err}]"
 
         if extracted_text.strip():
@@ -721,6 +753,13 @@ Return ONLY a valid JSON object matching this exact schema:
         "Node 2 (Context Creator) finished: %d extracted, %d attached",
         len(extraction_items),
         len(final_email_attachments),
+    )
+    node_context_creator_log.info(
+        "Context Creator finished",
+        extracted_count=len(extraction_items),
+        attachments_count=len(final_email_attachments),
+        extracted_length=len(final_extracted_context),
+        **_node_ctx(state),
     )
     app_logger.redInfo(
         "Context Creator output details",
@@ -911,6 +950,12 @@ Return a valid JSON object with 'execution_plans' matching the exact tool schema
             )
 
     except Exception as plan_err:
+        node_tool_planner_log.exception(
+            plan_err,
+            "LLM execution planning failed",
+            selected_tools=selected_tools,
+            **_node_ctx(state),
+        )
         app_logger.log_critical(
             message=f"LLM execution planning failed: {str(plan_err)}",
             category="llm_error",
@@ -937,6 +982,12 @@ Return a valid JSON object with 'execution_plans' matching the exact tool schema
         len(execution_plans),
         [p.get("tool") for p in execution_plans],
         requires_hitl,
+    )
+    node_tool_planner_log.info(
+        f"Generated {len(execution_plans)} execution plan(s)",
+        plans=[p.get("tool") for p in execution_plans],
+        requires_hitl=requires_hitl,
+        **_node_ctx(state),
     )
 
     if state.get("is_app_execution"):
@@ -982,6 +1033,12 @@ def hitl_gatekeeper(state: AgentState) -> Dict[str, Any]:
     current_status = state.get("approval_status", "pending")
 
     app_logger.blueInfo("Node 3 (HITL Gatekeeper): requires_hitl=%s, status='%s'", requires_hitl, current_status)
+    node_hitl_gatekeeper_log.info(
+        "Checking HITL policy",
+        requires_hitl=requires_hitl,
+        approval_status=current_status,
+        **_node_ctx(state),
+    )
 
     if requires_hitl and current_status != "approved":
         tool_id = state["tool_id"]
@@ -1134,6 +1191,7 @@ def tool_executor(state: AgentState) -> Dict[str, Any]:
     shared_context: Dict[str, Any] = {
         "tool_title": tool_title,
         "tool_id": tool_id,
+        "deployment_id": state.get("deployment_id") or (deploy_tool_data or {}).get("deployment_id"),
         "user_id": user_id,
         "deploy_tool_data": deploy_tool_data,
         "webhook_data": webhook_data,
@@ -1234,6 +1292,13 @@ def tool_executor(state: AgentState) -> Dict[str, Any]:
                     item_ref,
                     exc=item_err,
                 )
+                node_tool_executor_log.exception(
+                    item_err,
+                    f"Tool '{tool_name}' execution failed on item '{item_ref}'",
+                    executed_tool=tool_name,
+                    item_reference=str(item_ref),
+                    **_node_ctx(state),
+                )
                 error_cat = "email_error" if "email" in str(tool_name).lower() else ("api_error" if "api" in str(tool_name).lower() else "graph_execution")
                 app_logger.log_critical(
                     message=f"Execution failed for tool '{tool_name}' on item '{item_ref}': {item_err}",
@@ -1275,6 +1340,13 @@ def tool_executor(state: AgentState) -> Dict[str, Any]:
         tool_title,
         total_success_count,
         len(failed_items),
+    )
+    node_tool_executor_log.info(
+        f"Tool Executor complete for '{tool_title}'",
+        succeeded_count=total_success_count,
+        failed_count=len(failed_items),
+        plans=[p.get("tool") for p in execution_plans],
+        **_node_ctx(state),
     )
 
     succeeded_details = [
@@ -1358,6 +1430,23 @@ def tool_executor(state: AgentState) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 # 4. Graph Construction and Workflow Runner
 # ---------------------------------------------------------------------------
+def _traced_node(node_name: str, node_fn):
+    """Wraps a LangGraph node in a Sentry span with user_id, tool_id, deployment_id."""
+    def _wrapped(state: AgentState):
+        ctx = _node_ctx(state)
+        set_sentry_trace_context(**ctx)
+        span_attrs = {"sentry.op": "ai.graph.node", "node": node_name}
+        if ctx.get("user_id"):
+            span_attrs["user_id"] = str(ctx["user_id"])
+        if ctx.get("tool_id") is not None:
+            span_attrs["tool_id"] = str(ctx["tool_id"])
+        if ctx.get("deployment_id") is not None:
+            span_attrs["deployment_id"] = str(ctx["deployment_id"])
+        with sentry_sdk.start_span(name=f"graph_node.{node_name}", attributes=span_attrs):
+            return node_fn(state)
+    return _wrapped
+
+
 def build_agent_graph(checkpointer: BaseCheckpointSaver):
     """
     Compiles StateGraph with sequential nodes:
@@ -1369,11 +1458,11 @@ def build_agent_graph(checkpointer: BaseCheckpointSaver):
     """
     workflow = StateGraph(AgentState)
 
-    workflow.add_node("tool_selector", tool_selector_node)
-    workflow.add_node("context_creator_node", context_creator_node)
-    workflow.add_node("tool_planner", tool_planner_node)
-    workflow.add_node("hitl_gatekeeper", hitl_gatekeeper)
-    workflow.add_node("tool_executor", tool_executor)
+    workflow.add_node("tool_selector", _traced_node("tool_selector", tool_selector_node))
+    workflow.add_node("context_creator_node", _traced_node("context_creator_node", context_creator_node))
+    workflow.add_node("tool_planner", _traced_node("tool_planner", tool_planner_node))
+    workflow.add_node("hitl_gatekeeper", _traced_node("hitl_gatekeeper", hitl_gatekeeper))
+    workflow.add_node("tool_executor", _traced_node("tool_executor", tool_executor))
 
     workflow.add_edge(START, "tool_selector")
     workflow.add_edge("tool_selector", "context_creator_node")
@@ -1419,6 +1508,7 @@ class GraphEngine:
         user_id: Optional[str] = None,
         thread_id: Optional[str] = None,
         *,
+        deployment_id: Optional[int] = None,
         deploy_tool_data: Optional[Dict[str, Any]] = None,
         webhook_data: Optional[Any] = None,
         deployer_data: Optional[Dict[str, Any]] = None,
@@ -1501,11 +1591,19 @@ class GraphEngine:
             },
         )
 
+        resolved_deployment_id = deployment_id or (deploy_tool_data or {}).get("deployment_id")
+        set_sentry_trace_context(
+            user_id=eff_user_id,
+            tool_id=tool_id,
+            deployment_id=resolved_deployment_id,
+        )
+
         initial_state: AgentState = {
             "messages": [{"role": "user", "content": f"Run tool {tool_id}"}],
             "tool_id": tool_id,
             "tool_slug": tool.slug if tool else "",
             "user_id": eff_user_id,
+            "deployment_id": resolved_deployment_id,
             "thread_id": tid,
             "deploy_tool_data": deploy_tool_data,
             "webhook_data": webhook_data,
@@ -1551,12 +1649,28 @@ class GraphEngine:
 
         app_logger.blueInfo("GraphEngine starting execution for Tool #%s ('%s')", tool_id, tool_title)
         app_logger.redInfo("GraphEngine Thread=%s", tid)
+        graph_log.info(
+            f"Starting GraphEngine execution for '{tool_title}'",
+            user_id=eff_user_id,
+            tool_id=tool_id,
+            deployment_id=resolved_deployment_id,
+            thread_id=tid,
+            is_app_execution=is_app_execution,
+        )
 
         try:
             output = app.invoke(initial_state, config=config)
         except Exception as exc:
             app_logger.blueError("Graph invocation failed for Tool #%s: %s", tool_id, exc)
             app_logger.redError("Graph invocation failed for Tool #%s", tool_id, exc=exc)
+            graph_log.exception(
+                exc,
+                f"Graph invocation failed for '{tool_title}'",
+                user_id=eff_user_id,
+                tool_id=tool_id,
+                deployment_id=resolved_deployment_id,
+                thread_id=tid,
+            )
             app_logger.log_critical(
                 message=f"Fatal exception during LangGraph invoke on '{tool_title}': {exc}",
                 category="graph_execution",
@@ -1646,6 +1760,13 @@ class GraphEngine:
 
         app_logger.blueInfo("GraphEngine execution COMPLETED successfully for Tool #%s", tool_id)
         app_logger.redInfo("GraphEngine completed Thread=%s", tid)
+        graph_log.info(
+            f"GraphEngine execution COMPLETED for '{tool_title}'",
+            user_id=eff_user_id,
+            tool_id=tool_id,
+            deployment_id=resolved_deployment_id,
+            thread_id=tid,
+        )
 
         return {
             "status": "completed",
@@ -1673,8 +1794,15 @@ class GraphEngine:
 
         decision_clean = decision.lower().strip()
         hitl_resp_val = feedback.strip() if (feedback and feedback.strip()) else ("approved" if decision_clean in ["approve", "approved"] else "rejected")
+        snap_ctx = _node_ctx(state_snapshot.values)
+        set_sentry_trace_context(**snap_ctx)
         app_logger.blueInfo("GraphEngine resuming workflow with decision '%s'", decision_clean)
         app_logger.redInfo("GraphEngine resume_flow thread=%s feedback=%s", thread_id, bool(feedback))
+        graph_log.info(
+            f"Resuming workflow with decision '{decision_clean}'",
+            feedback_present=bool(feedback),
+            **snap_ctx,
+        )
 
         def _persist_job_state(new_status: str, result_val: Any = None, err_val: str = None):
             jobs = WebhookEventJob.objects.filter(thread_id=thread_id)
@@ -1760,6 +1888,7 @@ Return ONLY valid JSON matching this schema:
                 resumed_output = app.invoke(None, config=config)
                 app_logger.blueInfo("GraphEngine resumed execution completed successfully")
                 app_logger.redInfo("GraphEngine resumed execution completed for thread %s", thread_id)
+                graph_log.info("Resumed execution completed", **snap_ctx)
 
                 # Update associated WebhookEventJob with hitl_response and result
                 _persist_job_state(
@@ -1776,6 +1905,7 @@ Return ONLY valid JSON matching this schema:
             except Exception as exc:
                 app_logger.blueError("GraphEngine resumed execution failed: %s", exc)
                 app_logger.redError("GraphEngine resumed execution failed for thread %s", thread_id, exc=exc)
+                graph_log.exception(exc, "Resumed execution failed", decision=decision_clean, **snap_ctx)
                 app_logger.log_critical(
                     message=f"Fatal exception during resume_flow on thread {thread_id}: {exc}",
                     category="graph_execution",

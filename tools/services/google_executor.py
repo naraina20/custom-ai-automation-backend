@@ -6,7 +6,7 @@ from django.utils import timezone
 from googleapiclient.discovery import build
 from google.oauth2.credentials import Credentials as UserCredentials
 
-from core.logger import app_logger
+from core.logger import app_logger, google_exec_log
 from tools.models import GoogleProductCapability, SharedUserAsset, UserOAuthToken
 
 PLATFORM_SERVICE_ACCOUNT_EMAIL = "narainad308@gmail.com"
@@ -163,6 +163,12 @@ class GoogleExecutorService:
             )
             app_logger.blueError("Asset quarantine violation: file is not mapped to caller profile")
             app_logger.redError(msg)
+            google_exec_log.warning(
+                "Asset quarantine violation: file not mapped to user",
+                user_id=user_id,
+                file_id=clean_file_id,
+                product=product_name,
+            )
             return False, None, msg
 
         # Step 2: Cross-verify access against Google Drive API using Service Account
@@ -207,6 +213,12 @@ class GoogleExecutorService:
             asset.save()
             app_logger.blueInfo("Asset successfully cross-verified")
             app_logger.redInfo("Asset '%s' (%s) successfully cross-verified for user %s", asset.asset_name, clean_file_id, user_id)
+            google_exec_log.info(
+                "Asset successfully cross-verified",
+                user_id=user_id,
+                file_id=clean_file_id,
+                product=product_name,
+            )
             return True, asset, None
 
         except Exception as exc:
@@ -216,6 +228,13 @@ class GoogleExecutorService:
             )
             app_logger.blueError("Google Drive asset verification failed: %s", str(exc))
             app_logger.redError(err_msg, exc=exc)
+            google_exec_log.exception(
+                exc,
+                "Google Drive asset verification failed",
+                user_id=user_id,
+                file_id=clean_file_id,
+                product=product_name,
+            )
             asset.is_verified = False
             asset.last_error = str(exc)
             asset.save(update_fields=['is_verified', 'last_error', 'updated_at'])
@@ -233,6 +252,8 @@ class GoogleExecutorService:
         Strictly enforces that Gmail read/modify access is prohibited.
         """
         user_id = context.get('user_id') or context.get('deployer_data', {}).get('user_id') or 'system'
+        tool_id = context.get('tool_id') or context.get('deploy_tool_data', {}).get('tool_id')
+        deployment_id = context.get('deployment_id') or context.get('deploy_tool_data', {}).get('deployment_id')
         deployer_email = (
             context.get('deployer_data', {}).get('email')
             or context.get('user_details', {}).get('email')
@@ -411,6 +432,14 @@ class GoogleExecutorService:
                 else:
                     app_logger.blueError("Failed refreshing Google token: %s", err)
                     app_logger.redInfo("Failed refreshing Google token for user '%s': %s", user_id, err)
+                    google_exec_log.warning(
+                        "Failed refreshing Google token during execution",
+                        user_id=user_id,
+                        tool_id=tool_id,
+                        deployment_id=deployment_id,
+                        product=package_product_name,
+                        error=err,
+                    )
             else:
                 credentials = cls.build_user_oauth_credentials(token_rec.access_token, token_rec=token_rec)
 
@@ -426,13 +455,38 @@ class GoogleExecutorService:
             )
 
         # Execute using universal engine
-        result = execute_google_action(
-            credentials=credentials,
-            package_product_name=package_product_name,
+        try:
+            result = execute_google_action(
+                credentials=credentials,
+                package_product_name=package_product_name,
+                api_version=api_version,
+                target_resource_path=target_resource_path,
+                method_name=method_name,
+                **kwargs
+            )
+        except Exception as exc:
+            google_exec_log.exception(
+                exc,
+                "Google API action execution failed",
+                user_id=user_id,
+                tool_id=tool_id,
+                deployment_id=deployment_id,
+                product=package_product_name,
+                api_version=api_version,
+                resource_path=target_resource_path,
+                method_name=method_name,
+            )
+            raise
+
+        google_exec_log.info(
+            "Google API action executed",
+            user_id=user_id,
+            tool_id=tool_id,
+            deployment_id=deployment_id,
+            product=package_product_name,
             api_version=api_version,
-            target_resource_path=target_resource_path,
+            resource_path=target_resource_path,
             method_name=method_name,
-            **kwargs
         )
 
         return {

@@ -4,7 +4,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple, Union
 import requests
 from django.conf import settings
-from core.logger import app_logger
+from core.logger import app_logger, llm_log
 
 
 class LLMProviderError(Exception):
@@ -56,6 +56,12 @@ class GeminiQuotaManager:
             app_logger.blueError("Gemini model '%s' hit RPM rate limit; 60s cooldown", model_name)
 
         cls._exhausted_models[model_name] = unban_time
+        llm_log.warning(
+            "Gemini model cooldown set",
+            provider="gemini",
+            model=model_name,
+            is_daily=is_daily,
+        )
 
     @classmethod
     def mark_model_unavailable(cls, model_name: str):
@@ -127,6 +133,12 @@ class GroqQuotaManager:
             app_logger.blueError("Groq model '%s' hit RPM/TPM rate limit; 60s cooldown", model_name)
 
         cls._exhausted_models[model_name] = unban_time
+        llm_log.warning(
+            "Groq model cooldown set",
+            provider="groq",
+            model=model_name,
+            is_daily=is_daily,
+        )
 
     @classmethod
     def mark_model_unavailable(cls, model_name: str):
@@ -399,6 +411,7 @@ class LLMRouter:
             err_str = str(exc)
             app_logger.blueError("Error from HF Gravita Gradio microservice: %s", err_str)
             app_logger.redError("HF Gravita Gradio microservice trace", exc=exc)
+            llm_log.exception(exc, "HF Gravita Gradio microservice error", provider="hf_gravita")
 
             # Catch 429 Rate Limit / Quota Exceeded structures
             if "429" in err_str or "quota" in err_str.lower() or "rate limit" in err_str.lower():
@@ -528,6 +541,14 @@ class LLMRouter:
 
                     app_logger.blueError("Gemini model '%s' failed: %s; switching model", model_name, err_str)
                     app_logger.redError("Gemini model '%s' failure trace", model_name, exc=exc)
+                    llm_log.exception(
+                        exc,
+                        "Gemini model failed; switching model",
+                        provider="gemini",
+                        model=model_name,
+                        is_quota=is_quota,
+                        is_daily=is_daily,
+                    )
                     last_gemini_error = exc
                     continue
 
@@ -645,6 +666,14 @@ class LLMRouter:
 
                     app_logger.blueError("Groq model '%s' failed: %s; switching model", model_name, err_str)
                     app_logger.redError("Groq model '%s' failure trace", model_name, exc=exc)
+                    llm_log.exception(
+                        exc,
+                        "Groq model failed; switching model",
+                        provider="groq",
+                        model=model_name,
+                        is_quota=is_quota,
+                        is_daily=is_daily,
+                    )
                     last_groq_error = exc
                     continue
 
@@ -786,15 +815,18 @@ class LLMRouter:
             except ZeroGPUQuotaExceededError as quota_err:
                 app_logger.blueError("HF ZeroGPU quota limit reached (HTTP 429); falling back to backup provider")
                 app_logger.redError("HF ZeroGPU quota error details: %s", str(quota_err), exc=quota_err)
+                llm_log.exception(quota_err, "HF ZeroGPU quota limit reached", provider="hf_gravita", tier=tier)
                 last_error = quota_err
                 continue
             except Exception as exc:
                 app_logger.blueError("LLM provider %s failed: %s; attempting fallback", provider, str(exc))
                 app_logger.redError("LLM provider %s failure trace", provider, exc=exc)
+                llm_log.exception(exc, "LLM provider failed; attempting fallback", provider=provider, tier=tier)
                 last_error = exc
                 continue
 
         errors_summary = f"All configured LLM providers failed. Last error: {str(last_error)}"
         app_logger.blueError(errors_summary)
         app_logger.redError("All configured LLM providers failed", exc=last_error)
+        llm_log.exception(last_error, "All configured LLM providers failed", tier=tier, providers=provider_attempts)
         raise LLMProviderError(errors_summary)

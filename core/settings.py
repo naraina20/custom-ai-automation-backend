@@ -7,6 +7,10 @@ from pathlib import Path
 import socket
 from urllib.parse import urlparse, unquote
 from decouple import config, Csv
+from django.core.exceptions import PermissionDenied
+from django.http import Http404
+import sentry_sdk
+from sentry_sdk.integrations.django import DjangoIntegration
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -47,6 +51,7 @@ MIDDLEWARE = [
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
+    'core.middleware.SentryTraceContextMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
 ]
@@ -277,6 +282,82 @@ GROQ_MODELS_POOL = config(
 )
 HF_GRAVITA_ENDPOINT = config('HF_GRAVITA_ENDPOINT', default='https://hf.space')
 HF_TOKEN = config('HF_TOKEN', default='')
+
+# Sentry Monitoring, Trace Profiling & Structured Logging
+def _env_str(key: str, default: str = "") -> str:
+    val = str(config(key, default=default) or "").strip()
+    return val if val else default
+
+
+def _env_float(key: str, default: float) -> float:
+    raw = str(config(key, default="") or "").strip()
+    if not raw:
+        return float(default)
+    try:
+        return float(raw)
+    except ValueError:
+        return float(default)
+
+
+SENTRY_DSN = _env_str('SENTRY_DSN', '')
+SENTRY_ENVIRONMENT = _env_str('SENTRY_ENVIRONMENT', 'development' if DEBUG else 'production')
+SENTRY_RELEASE = _env_str('SENTRY_RELEASE', '') or None
+
+_default_traces_rate = _env_float('SENTRY_TRACES_SAMPLE_RATE', 0.1)
+SENTRY_TRACES_RATE = _env_float('SENTRY_TRACES_RATE', _default_traces_rate)
+SENTRY_PROFILE_SESSION_SAMPLE_RATE = _env_float('SENTRY_PROFILE_SESSION_SAMPLE_RATE', 1.0)
+
+IS_SENTRY_DEV = SENTRY_ENVIRONMENT.lower() in ('dev', 'development', 'local')
+# In development, console logging via app_logger stays active; stop Sentry errors & logs while keeping trace profiling ON.
+SENTRY_CAPTURE_LOGS_AND_ERRORS = not IS_SENTRY_DEV
+
+
+def sentry_traces_sampler(sampling_context):
+    # 1. If this request/task is part of a bigger trace, follow that decision
+    parent = sampling_context.get("parent_sampled")
+    if parent is not None:
+        return float(parent)
+
+    tx_ctx = sampling_context.get("transaction_context") or {}
+    name = tx_ctx.get("name") or ""
+    wsgi_env = sampling_context.get("wsgi_environ") or {}
+    asgi_scope = sampling_context.get("asgi_scope") or {}
+    path = wsgi_env.get("PATH_INFO") or asgi_scope.get("path") or name
+
+    # 2. Never trace health checks and static files
+    if "/health" in path or "/health" in name or path.startswith("/static") or name.startswith("/static"):
+        return 0.0
+
+    # 3. Always trace LangGraph agent & webhook execution flows
+    always_trace_paths = (
+        "/api/agent/",
+        "/api/webhooks/",
+    )
+    if any(p in path or p in name for p in always_trace_paths) or tx_ctx.get("op") in ("task.webhook", "ai.graph"):
+        return 1.0
+
+    # 4. Everything else: rate from SENTRY_TRACES_RATE
+    return SENTRY_TRACES_RATE
+
+
+def _drop_in_dev(payload, hint):
+    return None
+
+
+if SENTRY_DSN:
+    sentry_sdk.init(
+        dsn=SENTRY_DSN,
+        integrations=[DjangoIntegration(middleware_spans=False)],
+        environment=SENTRY_ENVIRONMENT,
+        release=SENTRY_RELEASE,
+        traces_sampler=sentry_traces_sampler,
+        profile_lifecycle="trace",
+        profile_session_sample_rate=SENTRY_PROFILE_SESSION_SAMPLE_RATE,
+        data_collection={"user_info": True},
+        ignore_errors=[Http404, PermissionDenied],
+        before_send=_drop_in_dev if IS_SENTRY_DEV else None,
+        before_send_log=_drop_in_dev if IS_SENTRY_DEV else None,
+    )
 
 # Disable default loggers; all application logs go through core.logger.app_logger
 LOGGING = {

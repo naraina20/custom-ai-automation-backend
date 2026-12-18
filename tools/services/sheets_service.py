@@ -4,7 +4,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 import urllib.parse
 import requests
 
-from core.logger import app_logger
+from core.logger import app_logger, sheets_log
 from tools.models import SharedUserAsset
 from tools.oauth_constants import PROVIDER_GOOGLE
 from tools.services.oauth_service import OAuthService
@@ -108,6 +108,7 @@ def _execute_sheets_api_request(
         # Handle 429 Rate Limit
         if resp.status_code == 429:
             app_logger.blueError("Google Sheets API 429 rate limit reached (attempt %d/%d)", attempt + 1, max_retries)
+            sheets_log.warning("Google Sheets API rate limit (429)", user_id=user_id, attempt=attempt + 1, max_retries=max_retries)
             if attempt == max_retries - 1:
                 raise GoogleSheetsRateLimitError("Google Sheets API rate limit exceeded. Please try again shortly.", status_code=429)
             time.sleep(1 * (2 ** attempt))
@@ -124,6 +125,7 @@ def _execute_sheets_api_request(
                     token_refreshed = True
                     app_logger.blueInfo("Google token refreshed; retrying Sheets API request")
                     app_logger.redInfo("Token refreshed for user %s; retrying Sheets API request", user_id)
+                    sheets_log.info("Google token refreshed; retrying Sheets API request", user_id=user_id)
                     continue
                 else:
                     raise GoogleSheetsAuthError(f"Google OAuth authorization expired or invalid: {err or 'Refresh failed'}", status_code=resp.status_code)
@@ -338,6 +340,7 @@ Return ONLY a JSON object conforming strictly to this format:
     except Exception as exc:
         app_logger.blueError("LLM row-alignment fix attempt failed: %s", str(exc))
         app_logger.redError("LLM row-alignment fix trace", exc=exc)
+        sheets_log.exception(exc, "LLM row-alignment fix attempt failed")
 
     return values
 
@@ -388,6 +391,7 @@ Return ONLY a JSON object conforming strictly to this format:
     except Exception as exc:
         app_logger.blueError("LLM row-length fix attempt failed; falling back to pad/trim")
         app_logger.redError("LLM row-length fix trace", exc=exc)
+        sheets_log.exception(exc, "LLM row-length fix attempt failed; falling back to pad/trim")
 
     # Deterministic fallback pad/trim
     adjusted = []
@@ -439,6 +443,14 @@ def write_values(
         misaligned_cols = check_semantic_misalignment(expected_headers, values)
         
         if mismatched_len or misaligned_cols:
+            sheets_log.warning(
+                "Detected sheet row alignment/length issue; triggering LLM fix",
+                user_id=user_id,
+                spreadsheet_id=spreadsheet_id,
+                sheet_title=sheet_title,
+                misaligned_cols=misaligned_cols,
+                mismatched_len=mismatched_len,
+            )
             if misaligned_cols:
                 app_logger.blueInfo("Detected semantic column misalignment; triggering LLM column re-alignment")
                 app_logger.redInfo("Semantic misalignment against headers: %s", expected_headers)
@@ -720,6 +732,13 @@ def get_sheet_planner_context(
         if not ok or not token:
             app_logger.blueError("Could not refresh Google token for sheet planner context: %s", err)
             app_logger.redInfo("Could not refresh Google token for user %s when building sheet planner context: %s", caller_uid, err)
+            sheets_log.warning(
+                "Could not refresh Google token for sheet planner context",
+                user_id=caller_uid,
+                deployment_id=deployment_id,
+                spreadsheet_id=target_sheet_id,
+                error=err,
+            )
             return ""
 
         sample = get_sheet_sample(target_sheet_id, sheet_title="Sheet1", sample_rows=2, access_token=token, user_id=caller_uid)
@@ -762,6 +781,13 @@ CRITICAL RULES FOR 'write_sheet':
     except Exception as exc:
         app_logger.blueError("Failed to fetch target sheet schema for planner context: %s", exc)
         app_logger.redError("Target sheet schema fetch trace", exc=exc)
+        sheets_log.exception(
+            exc,
+            "Failed to fetch target sheet schema for planner context",
+            user_id=caller_uid,
+            deployment_id=deployment_id,
+            spreadsheet_id=target_sheet_id,
+        )
         return ""
 
 

@@ -13,7 +13,7 @@ from rest_framework.response import Response
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework import serializers
 
-from core.logger import app_logger
+from core.logger import app_logger, webhooks_view_log, set_sentry_trace_context
 from .models import CustomTool, FailedWebhookJob, UserToolDeployment, WebhookEventJob, SharedUserAsset
 from .serializers import UserToolDeploymentSerializer
 from .services.oauth_service import OAuthService
@@ -65,6 +65,27 @@ class UserToolDeployRequestSerializer(serializers.Serializer):
     shared_user_asset_id = serializers.IntegerField(required=False, allow_null=True)
 
 
+class UserToolDeployUpdateSerializer(serializers.Serializer):
+    deployment_id = serializers.IntegerField(required=True)
+    user_id = serializers.CharField(required=False, allow_blank=True)
+    config_data = serializers.DictField(required=False)
+    requires_hitl = serializers.BooleanField(required=False)
+    notify_on_completion = serializers.BooleanField(required=False)
+    email_service = serializers.ChoiceField(
+        choices=UserToolDeployment.EmailService.choices,
+        required=False,
+    )
+    drive_file_mode = serializers.ChoiceField(
+        choices=list(UserToolDeployment.DriveFileMode.choices) + [('none', 'none')],
+        required=False,
+        allow_null=True,
+        allow_blank=True,
+    )
+    google_email = serializers.CharField(required=False, allow_blank=True)
+    google_app_password = serializers.CharField(required=False, allow_blank=True)
+    shared_user_asset_id = serializers.IntegerField(required=False, allow_null=True)
+
+
 class UserToolDeployView(APIView):
     """
     POST /api/tools/deploy/
@@ -103,6 +124,9 @@ class UserToolDeployView(APIView):
         tool_id = request.query_params.get('tool_id')
         if tool_id:
             queryset = queryset.filter(tool_id=tool_id)
+
+        request._sentry_trace_ctx = {"user_id": user_id, "tool_id": tool_id}
+        set_sentry_trace_context(user_id=user_id, tool_id=tool_id)
 
         serializer = UserToolDeploymentSerializer(queryset, many=True, context={'request': request})
         return Response(serializer.data, status=status.HTTP_200_OK)
@@ -168,9 +192,158 @@ class UserToolDeployView(APIView):
                 "config_keys": list(config_data.keys()),
             },
         )
+        webhooks_view_log.info(
+            f"Deployed tool '{tool.title}'",
+            user_id=user_id,
+            tool_id=tool_id,
+            deployment_id=deployment.id,
+            email_service=email_service,
+            drive_file_mode=drive_file_mode,
+        )
+        request._sentry_trace_ctx = {"user_id": user_id, "tool_id": tool_id, "deployment_id": deployment.id}
+        set_sentry_trace_context(user_id=user_id, tool_id=tool_id, deployment_id=deployment.id)
 
         serializer_out = UserToolDeploymentSerializer(deployment, context={'request': request})
         return Response(serializer_out.data, status=status.HTTP_201_CREATED)
+
+    def patch(self, request, *args, **kwargs):
+        """
+        PATCH /api/tools/deploy/
+        Updates an existing active UserToolDeployment instance with saved settings
+        (email_service, google_email, google_app_password, drive_file_mode,
+        notify_on_completion, requires_hitl, config_data, shared_user_asset_id).
+        """
+        serializer = UserToolDeployUpdateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
+        deployment_id = data['deployment_id']
+        caller_user_id = (
+            getattr(request.user, 'user_id', None)
+            or request.headers.get('X-User-Id')
+            or data.get('user_id')
+            or ''
+        ).strip()
+
+        deployment = (
+            UserToolDeployment.objects
+            .select_related('tool')
+            .filter(id=deployment_id, is_active=True)
+            .first()
+        )
+        if not deployment:
+            return Response({"error": "Deployment instance not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        if caller_user_id and deployment.user_id and deployment.user_id != caller_user_id:
+            return Response({"error": "Permission denied for this deployment instance."}, status=status.HTTP_403_FORBIDDEN)
+
+        effective_user_id = deployment.user_id or caller_user_id
+        update_fields = ['updated_at']
+
+        merged_config = dict(deployment.config_data or {})
+        if 'config_data' in data:
+            merged_config.update(data['config_data'] or {})
+
+        if 'requires_hitl' in data:
+            deployment.requires_hitl = bool(data['requires_hitl'])
+            merged_config['requires_hitl'] = deployment.requires_hitl
+            update_fields.append('requires_hitl')
+
+        if 'notify_on_completion' in data:
+            deployment.notify_on_completion = bool(data['notify_on_completion'])
+            update_fields.append('notify_on_completion')
+
+        if 'email_service' in data:
+            deployment.email_service = data['email_service']
+            update_fields.append('email_service')
+
+        if 'drive_file_mode' in data:
+            raw_drive_mode = data['drive_file_mode']
+            deployment.drive_file_mode = (
+                None if not raw_drive_mode or raw_drive_mode == 'none' else raw_drive_mode
+            )
+            update_fields.append('drive_file_mode')
+            if deployment.drive_file_mode is None:
+                for stale_key in ('google_file_id', 'google_file_name', 'google_file_mime', 'google_file_url'):
+                    merged_config.pop(stale_key, None)
+                merged_config['file_products'] = []
+
+        if 'google_email' in data:
+            deployment.google_email = data['google_email']
+            update_fields.append('google_email')
+
+        if 'google_app_password' in data:
+            deployment.google_app_password = data['google_app_password']
+            update_fields.append('google_app_password')
+        elif data.get('email_service') and data['email_service'] != UserToolDeployment.EmailService.APP_PASSWORD:
+            deployment.google_app_password = ''
+            update_fields.append('google_app_password')
+
+        deployment.config_data = merged_config
+        update_fields.append('config_data')
+        deployment.save(update_fields=list(dict.fromkeys(update_fields)))
+
+        if deployment.drive_file_mode is None:
+            SharedUserAsset.objects.filter(
+                deployment=deployment,
+                user_id=effective_user_id,
+            ).update(deployment=None)
+        elif 'shared_user_asset_id' in data:
+            asset_id = data['shared_user_asset_id']
+            if asset_id is None:
+                SharedUserAsset.objects.filter(
+                    deployment=deployment,
+                    user_id=effective_user_id,
+                ).update(deployment=None)
+            else:
+                SharedUserAsset.objects.filter(
+                    deployment=deployment,
+                    user_id=effective_user_id,
+                ).exclude(id=asset_id).update(deployment=None)
+                SharedUserAsset.objects.filter(
+                    id=asset_id,
+                    user_id=effective_user_id,
+                ).update(deployment=deployment, is_active=True)
+
+        app_logger.blueInfo(
+            "Updated deployment #%s for tool '%s' (ID: %s)",
+            deployment.id,
+            deployment.tool.title,
+            deployment.tool_id,
+        )
+        app_logger.redInfo(
+            "UserToolDeployView patched deployment #%s for user '%s'",
+            deployment.id,
+            effective_user_id,
+            details={
+                "deployment_id": deployment.id,
+                "tool_id": deployment.tool_id,
+                "email_service": deployment.email_service,
+                "drive_file_mode": deployment.drive_file_mode,
+                "config_keys": list(merged_config.keys()),
+            },
+        )
+        webhooks_view_log.info(
+            f"Updated deployment for '{deployment.tool.title}'",
+            user_id=effective_user_id,
+            tool_id=deployment.tool_id,
+            deployment_id=deployment.id,
+            email_service=deployment.email_service,
+            drive_file_mode=deployment.drive_file_mode,
+        )
+        request._sentry_trace_ctx = {
+            "user_id": effective_user_id,
+            "tool_id": deployment.tool_id,
+            "deployment_id": deployment.id,
+        }
+        set_sentry_trace_context(
+            user_id=effective_user_id,
+            tool_id=deployment.tool_id,
+            deployment_id=deployment.id,
+        )
+
+        serializer_out = UserToolDeploymentSerializer(deployment, context={'request': request})
+        return Response(serializer_out.data, status=status.HTTP_200_OK)
 
 
 class WebhookIngestView(APIView):
@@ -191,6 +364,7 @@ class WebhookIngestView(APIView):
             tool = deployment.tool
             effective_user_id = deployment.user_id
             deploy_tool_data = dict(deployment.config_data or {})
+            deploy_tool_data["deployment_id"] = deployment.id
             deploy_tool_data["requires_hitl"] = deployment.requires_hitl
             deploy_tool_data["notify_on_completion"] = deployment.notify_on_completion
             deploy_tool_data["email_service"] = deployment.email_service
@@ -214,10 +388,18 @@ class WebhookIngestView(APIView):
         if not tool:
             app_logger.blueError("Webhook Ingestion: invalid webhook endpoint")
             app_logger.redError("Webhook Ingestion: invalid webhook token '%s'", webhook_secret)
+            webhooks_view_log.warning("Invalid webhook endpoint")
             return Response(
                 {"error": "Invalid webhook endpoint. Tool deployment not found."},
                 status=status.HTTP_404_NOT_FOUND
             )
+
+        request._sentry_trace_ctx = {
+            "user_id": effective_user_id,
+            "tool_id": tool.id,
+            "deployment_id": deployment.id if deployment else None,
+        }
+        set_sentry_trace_context(**request._sentry_trace_ctx)
 
         # 2. Extract Standardized 4 Data Fields
         raw_payload = request.data
@@ -269,6 +451,12 @@ class WebhookIngestView(APIView):
                 tool.title,
                 recent_requests_count,
                 rate_limit_per_min,
+            )
+            webhooks_view_log.warning(
+                f"Webhook rate limit exceeded for '{tool.title}'",
+                user_id=effective_user_id or tool.author_id,
+                tool_id=tool.id,
+                deployment_id=deployment.id if deployment else None,
             )
             return Response(
                 {
@@ -529,6 +717,13 @@ class WebhookIngestView(APIView):
                 "idempotency_key": idempotency_key,
                 "status": "queued",
             },
+        )
+        webhooks_view_log.info(
+            f"Inbound webhook queued as Job #{job.id} for '{tool.title}'",
+            user_id=effective_user_id or tool.author_id,
+            tool_id=tool.id,
+            deployment_id=deployment.id if deployment else None,
+            job_id=job.id,
         )
 
         # 8. Return IMMEDIATE HTTP 202 Response to Webhook Caller (< 30ms)
@@ -1023,6 +1218,8 @@ def resume_failed_webhooks_for_deployment(
         if extra_config and isinstance(extra_config, dict):
             deploy_tool_data = {**deploy_tool_data, **extra_config}
         deploy_tool_data = dict(deploy_tool_data or {})
+        if deployment:
+            deploy_tool_data["deployment_id"] = deployment.id
         deploy_tool_data.setdefault("notify_on_completion", bool(deployment.notify_on_completion) if deployment else False)
         deploy_tool_data["shared_user_assets"] = get_active_shared_assets_for_deployment(deployment)
         deploy_tool_data["email_sender_ids"] = EmailService.get_sender_ids_payload()

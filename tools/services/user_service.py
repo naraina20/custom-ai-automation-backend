@@ -3,7 +3,7 @@ import requests
 from typing import Optional, Dict, Any
 from django.conf import settings
 from decouple import config
-from core.logger import app_logger
+from core.logger import app_logger, user_service_log
 
 # In-memory cache for Clerk user details: user_id -> (timestamp, data_dict)
 _CLERK_USER_CACHE: Dict[str, tuple[float, Dict[str, Any]]] = {}
@@ -101,10 +101,12 @@ class UserService:
                     clean_user_id,
                     resp.text[:200],
                 )
+                user_service_log.warning("Clerk API user fetch failed", user_id=clean_user_id, status_code=resp.status_code)
                 return None
         except Exception as exc:
             app_logger.blueError("Exception fetching Clerk user details: %s", str(exc))
             app_logger.redError("Exception fetching Clerk user details for %s", clean_user_id, exc=exc)
+            user_service_log.exception(exc, "Exception fetching Clerk user details", user_id=clean_user_id)
             return None
 
     @classmethod
@@ -133,6 +135,7 @@ class UserService:
                 return tok.account_email.strip()
         except Exception as e:
             app_logger.redError("Could not lookup UserOAuthToken for user %s", clean_user_id, exc=e)
+            user_service_log.exception(e, "Could not lookup UserOAuthToken", user_id=clean_user_id)
 
         # Step 2: Try Clerk API
         clerk_data = cls.fetch_clerk_user(clean_user_id)

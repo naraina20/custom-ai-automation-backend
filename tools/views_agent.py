@@ -6,7 +6,7 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.parsers import JSONParser, FormParser, MultiPartParser
 from rest_framework import serializers
 
-from core.logger import app_logger
+from core.logger import app_logger, agent_view_log
 from .models import CustomTool, WebhookEventJob, UserToolDeployment
 from .views_webhooks import get_active_shared_assets_for_deployment
 from .services.graph_engine import GraphEngine
@@ -218,6 +218,7 @@ class AgentRunView(APIView):
 
         deploy_tool_data = dict(deploy_tool_data or {})
         if deployment:
+            deploy_tool_data["deployment_id"] = deployment.id
             deploy_tool_data["requires_hitl"] = deployment.requires_hitl
             deploy_tool_data.setdefault("notify_on_completion", deployment.notify_on_completion)
             deploy_tool_data.setdefault("email_service", deployment.email_service)
@@ -278,6 +279,19 @@ class AgentRunView(APIView):
             list(deploy_tool_data.keys()),
             details=input_data,
         )
+        agent_view_log.info(
+            f"AgentRunView initiating run for '{tool.title}'",
+            user_id=user_id,
+            tool_id=tool_id,
+            deployment_id=deployment.id if deployment else None,
+            thread_id=thread_id,
+            sync=run_sync,
+        )
+        request._sentry_trace_ctx = {
+            "user_id": user_id,
+            "tool_id": tool_id,
+            "deployment_id": deployment.id if deployment else None,
+        }
 
         if run_sync:
             try:
@@ -286,6 +300,7 @@ class AgentRunView(APIView):
                     input_data=input_data,
                     user_id=user_id,
                     thread_id=thread_id,
+                    deployment_id=deployment.id if deployment else None,
                     deploy_tool_data=deploy_tool_data,
                     webhook_data=webhook_data,
                     deployer_data=deployer_data,
@@ -306,6 +321,14 @@ class AgentRunView(APIView):
             except Exception as exc:
                 app_logger.blueError("Agent execution run failed on tool '%s': %s", tool.title, exc)
                 app_logger.redError("Agent execution run failed on tool '%s'", tool.title, exc=exc)
+                agent_view_log.exception(
+                    exc,
+                    f"AgentRunView failed for '{tool.title}'",
+                    user_id=user_id,
+                    tool_id=tool_id,
+                    deployment_id=deployment.id if deployment else None,
+                    thread_id=thread_id,
+                )
                 return Response(
                     {"error": f"Failed to execute agent: {str(exc)}"},
                     status=status.HTTP_500_INTERNAL_SERVER_ERROR
@@ -355,29 +378,42 @@ class AgentDecisionView(APIView):
 
         app_logger.blueInfo("AgentDecisionView processing HITL decision '%s'", decision)
         app_logger.redInfo("AgentDecisionView thread=%s feedback=%s", thread_id, bool(feedback))
+        agent_view_log.info("AgentDecisionView processing HITL decision", decision=decision, thread_id=thread_id)
 
         try:
+            user_id = getattr(request.user, 'user_id', None) or getattr(request.user, 'username', 'default_user')
+            state_vals = {}
+            target_tool = None
+            target_tool_id = None
+
             # Locate or create WebhookEventJob for background tracking
             job = WebhookEventJob.objects.filter(thread_id=thread_id).order_by('-created_at').first()
             if not job:
                 app, _ = GraphEngine.get_app()
                 state_snapshot = app.get_state({"configurable": {"thread_id": thread_id}})
-                target_tool_id = state_snapshot.values.get("tool_id") if state_snapshot and state_snapshot.values else None
+                state_vals = (state_snapshot.values if state_snapshot and state_snapshot.values else {}) or {}
+                target_tool_id = state_vals.get("tool_id")
                 target_tool = CustomTool.objects.filter(pk=target_tool_id).first() if target_tool_id else None
+                user_id = state_vals.get("user_id") or user_id
                 if target_tool:
-                    user_id = getattr(request.user, 'user_id', None) or getattr(request.user, 'username', 'default_user')
                     job = WebhookEventJob.objects.create(
                         tool=target_tool,
-                        deployment_id=state_snapshot.values.get("deployment_id") if state_snapshot and state_snapshot.values else None,
+                        deployment_id=state_vals.get("deployment_id"),
                         user_id=user_id,
                         idempotency_key=f"hitl_{thread_id}",
                         thread_id=thread_id,
-                        webhook_data=(state_snapshot.values.get("input_data") if state_snapshot and state_snapshot.values else {}) or {},
-                        deploy_tool_data=(state_snapshot.values.get("deploy_tool_data") if state_snapshot and state_snapshot.values else {}) or {},
-                        deployer_data=(state_snapshot.values.get("deployer_data") if state_snapshot and state_snapshot.values else {}) or {},
-                        tool_owner_data=(state_snapshot.values.get("tool_owner_data") if state_snapshot and state_snapshot.values else {}) or {},
+                        webhook_data=state_vals.get("input_data") or {},
+                        deploy_tool_data=state_vals.get("deploy_tool_data") or {},
+                        deployer_data=state_vals.get("deployer_data") or {},
+                        tool_owner_data=state_vals.get("tool_owner_data") or {},
                         status='queued',
                     )
+
+            request._sentry_trace_ctx = {
+                "user_id": job.user_id if job else user_id,
+                "tool_id": job.tool_id if job else target_tool_id,
+                "deployment_id": job.deployment_id if job else state_vals.get("deployment_id"),
+            }
 
             if job:
                 job.status = 'queued'
@@ -400,13 +436,16 @@ class AgentDecisionView(APIView):
                     status=status.HTTP_200_OK
                 )
             else:
+                deploy_tool_data = state_vals.get("deploy_tool_data") or {}
+                deployer_data = state_vals.get("deployer_data") or {}
+                tool_title = target_tool.title if target_tool else f"Tool #{target_tool_id or 'Unknown'}"
                 result = GraphEngine.resume_flow(thread_id=thread_id, decision=decision, feedback=feedback)
                 if result.get("status") == "completed" and deploy_tool_data.get("notify_on_completion"):
                     NotificationService.broadcast_webhook_completion(
                         user_id=user_id,
-                        tool_title=tool.title,
+                        tool_title=tool_title,
                         status='completed',
-                        summary=(result.get('result') or {}).get('summary', f"Workflow execution completed for '{tool.title}'."),
+                        summary=(result.get('result') or {}).get('summary', f"Workflow execution completed for '{tool_title}'."),
                         result=result.get('result'),
                         user_email=deployer_data.get('email'),
                         send_completion_email=True,
@@ -415,6 +454,7 @@ class AgentDecisionView(APIView):
         except Exception as exc:
             app_logger.blueError("Agent decision resume failed: %s", exc)
             app_logger.redError("Agent decision resume failed for thread %s", thread_id, exc=exc)
+            agent_view_log.exception(exc, "AgentDecisionView failed", thread_id=thread_id)
             return Response(
                 {"error": f"Failed to process agent decision: {str(exc)}"},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR

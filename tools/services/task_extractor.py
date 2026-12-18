@@ -2,7 +2,7 @@ import json
 from typing import Any, Dict, List, Optional
 from django.conf import settings
 
-from core.logger import app_logger
+from core.logger import app_logger, task_extractor_log
 from tools.services.llm_router import LLMRouter
 
 
@@ -192,6 +192,7 @@ Return ONLY a valid JSON object matching this schema:
             if not tasks_paragraph and tasks_list:
                 tasks_paragraph = " ".join(f"{t.rstrip('.')}. " for t in tasks_list).strip()
 
+            task_extractor_log.info("Extracted tasks via LLM", task_count=len(tasks_list), has_feedback=bool(feedback))
             return {
                 "title": data.get("title") or "Custom Automation Tool",
                 "original_prompt": description.strip(),
@@ -205,4 +206,5 @@ Return ONLY a valid JSON object matching this schema:
         except Exception as exc:
             app_logger.blueError("Failed to extract tasks via LLM: %s", exc)
             app_logger.redError("Task extraction LLM failure trace", exc=exc)
+            task_extractor_log.exception(exc, "Failed to extract tasks via LLM", has_feedback=bool(feedback))
             raise TaskExtractionError(f"AI task extraction failed: {str(exc)}") from exc

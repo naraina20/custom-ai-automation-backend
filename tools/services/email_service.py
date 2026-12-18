@@ -2,7 +2,7 @@ import re
 from typing import Any, Dict, List, Optional, Union
 from django.conf import settings
 from django.core.mail import EmailMultiAlternatives, get_connection
-from core.logger import app_logger
+from core.logger import app_logger, email_log
 
 
 class EmailService:
@@ -69,6 +69,7 @@ class EmailService:
         except Exception as exc:
             app_logger.blueError("Could not construct Brevo SMTP connection; using default connection")
             app_logger.redError("Brevo SMTP connection setup error", exc=exc)
+            email_log.exception(exc, "Could not construct Brevo SMTP connection; using default connection", host=bravo_host, port=bravo_port)
             return get_connection(fail_silently=fail_silently)
 
     @classmethod
@@ -143,10 +144,18 @@ class EmailService:
                     else:
                         app_logger.blueError("Email attachment file not found")
                         app_logger.redInfo("Missing email attachment file path: %s", file_path)
+                        email_log.warning("Email attachment file not found", context=eff_context, from_email=eff_from_email)
 
             msg.send()
             app_logger.blueInfo("Email delivered successfully via Brevo SMTP")
             app_logger.redInfo("Email delivered to %s from %s (Subject: '%s')", recipients, eff_from_email, subject)
+            email_log.info(
+                "Email delivered successfully via Brevo SMTP",
+                context=eff_context,
+                from_email=eff_from_email,
+                recipient_count=len(recipients),
+                subject=subject,
+            )
 
             return {
                 "status": "success",
@@ -159,6 +168,14 @@ class EmailService:
         except Exception as exc:
             app_logger.blueError("Brevo SMTP email dispatch failed: %s", exc)
             app_logger.redError("Failed to deliver email to %s", recipients, exc=exc)
+            email_log.exception(
+                exc,
+                "Brevo SMTP email dispatch failed",
+                context=eff_context,
+                from_email=eff_from_email,
+                recipient_count=len(recipients),
+                subject=subject,
+            )
             if not fail_silently:
                 raise
             return {

@@ -1,8 +1,9 @@
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 from django.db import connection, connections
+import sentry_sdk
 
-from core.logger import app_logger
+from core.logger import app_logger, webhook_queue_log, set_sentry_trace_context
 from tools.models import WebhookEventJob
 from tools.services.graph_engine import GraphEngine
 from tools.services.notification_service import NotificationService
@@ -50,6 +51,14 @@ class WebhookQueue:
 
     @classmethod
     def _run_job_safe(cls, job_id: int) -> None:
+        with sentry_sdk.start_span(
+            name="webhook.execute_job",
+            attributes={"sentry.op": "task.webhook", "job_id": job_id},
+        ):
+            cls._run_job_impl(job_id)
+
+    @classmethod
+    def _run_job_impl(cls, job_id: int) -> None:
         # Ensure a clean thread-local DB connection for this background worker
         try:
             connection.close()
@@ -63,11 +72,24 @@ class WebhookQueue:
                 app_logger.blueError("WebhookQueue: Job #%s not found in database.", job_id)
                 return
 
+            set_sentry_trace_context(
+                user_id=job.user_id,
+                tool_id=job.tool_id,
+                deployment_id=job.deployment_id,
+            )
+
             job.status = 'processing'
             job.save(update_fields=['status', 'updated_at'])
 
             app_logger.blueInfo("WebhookQueue: Worker started processing Job #%s for '%s'", job.id, job.tool.title)
             app_logger.redInfo("WebhookQueue Job #%s idempotency_key=%s", job.id, job.idempotency_key)
+            webhook_queue_log.info(
+                f"Worker started processing Job #{job.id} for '{job.tool.title}'",
+                job_id=job.id,
+                user_id=job.user_id,
+                tool_id=job.tool_id,
+                deployment_id=job.deployment_id,
+            )
 
             # Build comprehensive execution payload
             raw_payload = job.webhook_data
@@ -102,6 +124,7 @@ class WebhookQueue:
                 tool_id=job.tool.id,
                 input_data=payload,
                 user_id=job.user_id,
+                deployment_id=job.deployment_id,
                 deploy_tool_data=job.deploy_tool_data,
                 webhook_data=job.webhook_data,
                 deployer_data=job.deployer_data,
@@ -124,6 +147,14 @@ class WebhookQueue:
                 job.result = execution_response.get('result') or {}
                 job.save(update_fields=['status', 'thread_id', 'result', 'updated_at'])
                 app_logger.blueInfo("WebhookQueue: Job #%s for '%s' COMPLETED successfully.", job.id, job.tool.title)
+                webhook_queue_log.info(
+                    f"Job #{job.id} COMPLETED for '{job.tool.title}'",
+                    job_id=job.id,
+                    user_id=job.user_id,
+                    tool_id=job.tool_id,
+                    deployment_id=job.deployment_id,
+                    thread_id=thread_id,
+                )
 
                 # Broadcast notification to user
                 NotificationService.broadcast_webhook_completion(
@@ -143,6 +174,14 @@ class WebhookQueue:
                 job.error_message = err_msg
                 job.save(update_fields=['status', 'thread_id', 'error_message', 'updated_at'])
                 app_logger.blueError("WebhookQueue: Job #%s for '%s' failed: %s", job.id, job.tool.title, err_msg)
+                webhook_queue_log.error(
+                    f"Job #{job.id} failed for '{job.tool.title}': {err_msg}",
+                    job_id=job.id,
+                    user_id=job.user_id,
+                    tool_id=job.tool_id,
+                    deployment_id=job.deployment_id,
+                    thread_id=thread_id,
+                )
 
                 NotificationService.broadcast_webhook_completion(
                     user_id=job.user_id,
@@ -156,6 +195,7 @@ class WebhookQueue:
         except Exception as exc:
             app_logger.blueError("WebhookQueue: Fatal worker exception on Job #%s: %s", job_id, exc)
             app_logger.redError("WebhookQueue: Fatal worker exception on Job #%s", job_id, exc=exc)
+            webhook_queue_log.exception(exc, f"Fatal worker exception on Job #{job_id}", job_id=job_id)
             try:
                 job = WebhookEventJob.objects.filter(id=job_id).first()
                 if job:
@@ -202,6 +242,14 @@ class WebhookQueue:
 
     @classmethod
     def _run_resume_safe(cls, job_id: int, thread_id: str, decision: str, feedback: str = "") -> None:
+        with sentry_sdk.start_span(
+            name="webhook.resume_job",
+            attributes={"sentry.op": "task.webhook", "job_id": job_id, "thread_id": thread_id},
+        ):
+            cls._run_resume_impl(job_id, thread_id, decision, feedback)
+
+    @classmethod
+    def _run_resume_impl(cls, job_id: int, thread_id: str, decision: str, feedback: str = "") -> None:
         # Ensure a clean thread-local DB connection for this background worker
         try:
             connection.close()
@@ -215,6 +263,12 @@ class WebhookQueue:
                 app_logger.blueError("WebhookQueue: Job #%s not found in database for HITL resumption.", job_id)
                 return
 
+            set_sentry_trace_context(
+                user_id=job.user_id,
+                tool_id=job.tool_id,
+                deployment_id=job.deployment_id,
+            )
+
             hitl_resp_val = feedback.strip() if (feedback and feedback.strip()) else ("approved" if decision.lower().strip() in ["approve", "approved"] else "rejected")
             job.status = 'processing'
             job.hitl_response = hitl_resp_val
@@ -224,6 +278,14 @@ class WebhookQueue:
             job.save(update_fields=['status', 'hitl_response', 'webhook_data', 'updated_at'])
 
             app_logger.blueInfo("WebhookQueue: Resuming Job #%s for '%s' with decision '%s'", job.id, job.tool.title, decision)
+            webhook_queue_log.info(
+                f"Resuming Job #{job.id} with decision '{decision}'",
+                job_id=job.id,
+                user_id=job.user_id,
+                tool_id=job.tool_id,
+                deployment_id=job.deployment_id,
+                thread_id=thread_id,
+            )
 
             # Send immediate on-app socket update that execution is resuming
             NotificationService.broadcast_step_progress(
@@ -339,6 +401,7 @@ class WebhookQueue:
         except Exception as exc:
             app_logger.blueError("WebhookQueue: Fatal worker exception on Job #%s during resume: %s", job_id, exc)
             app_logger.redError("WebhookQueue: Fatal worker exception on Job #%s during resume", job_id, exc=exc)
+            webhook_queue_log.exception(exc, f"Fatal worker exception on Job #{job_id} during resume", job_id=job_id, thread_id=thread_id)
             try:
                 job = WebhookEventJob.objects.filter(id=job_id).first()
                 if job:

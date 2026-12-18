@@ -13,6 +13,7 @@ services:
     environment:
       - PORT=8000
       - PYTHONUNBUFFERED=1
+      - SENTRY_RELEASE=${IMAGE_TAG:-}
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/health/"]
       interval: 30s

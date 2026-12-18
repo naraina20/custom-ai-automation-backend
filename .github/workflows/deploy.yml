@@ -66,6 +66,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # needed so Sentry can see commit history
 
       - name: Resolve Target Git SHA Tag
         id: target
@@ -77,6 +79,17 @@ jobs:
             echo "Selected Current Commit SHA: ${{ github.sha }}"
             echo "tag=${{ github.sha }}" >> $GITHUB_OUTPUT
           fi
+
+      - name: Create Sentry release
+        if: "${{ secrets.SENTRY_AUTH_TOKEN != '' }}"
+        uses: getsentry/action-release@v3
+        env:
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+          SENTRY_ORG: ${{ secrets.SENTRY_ORG }}
+          SENTRY_PROJECT: ${{ secrets.SENTRY_PROJECT }}
+        with:
+          environment: production
+          version: ${{ steps.target.outputs.tag }}
 
       - name: Base64 encode .env for safe transfer
         id: env_encode
