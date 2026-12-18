@@ -223,7 +223,8 @@ class AgentRunView(APIView):
             deploy_tool_data.setdefault("notify_on_completion", deployment.notify_on_completion)
             deploy_tool_data.setdefault("email_service", deployment.email_service)
             deploy_tool_data.setdefault("google_email", deployment.google_email)
-            deploy_tool_data.setdefault("google_app_password", deployment.google_app_password)
+            if not deploy_tool_data.get("google_app_password"):
+                deploy_tool_data["google_app_password"] = deployment.google_app_password
             deploy_tool_data.setdefault("drive_file_mode", deployment.drive_file_mode)
             deploy_tool_data["shared_user_assets"] = get_active_shared_assets_for_deployment(deployment)
         else:

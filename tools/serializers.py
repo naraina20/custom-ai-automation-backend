@@ -88,6 +88,7 @@ class UserToolDeploymentSerializer(serializers.ModelSerializer):
     tool_title = serializers.CharField(source='tool.title', read_only=True)
     tool_slug = serializers.CharField(source='tool.slug', read_only=True)
     shared_assets = serializers.SerializerMethodField(read_only=True)
+    has_google_app_password = serializers.SerializerMethodField(read_only=True)
 
     class Meta:
         model = UserToolDeployment
@@ -105,13 +106,24 @@ class UserToolDeploymentSerializer(serializers.ModelSerializer):
             'email_service',
             'drive_file_mode',
             'google_email',
-            'google_app_password',
+            'has_google_app_password',
             'shared_assets',
             'is_active',
             'created_at',
             'updated_at',
         ]
-        read_only_fields = ['id', 'user_webhook_secret', 'webhook_url', 'shared_assets', 'created_at', 'updated_at']
+        read_only_fields = [
+            'id',
+            'user_webhook_secret',
+            'webhook_url',
+            'has_google_app_password',
+            'shared_assets',
+            'created_at',
+            'updated_at',
+        ]
+
+    def get_has_google_app_password(self, obj) -> bool:
+        return bool(obj.google_app_password)
 
     def get_webhook_url(self, obj) -> str:
         request = self.context.get('request')
@@ -194,6 +206,7 @@ class CustomToolPublicSerializer(serializers.ModelSerializer):
             'google_products',
             'form_schema',
             'created_at',
+            'updated_at',
         ]
         read_only_fields = fields
 

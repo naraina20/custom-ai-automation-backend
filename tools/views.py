@@ -1,5 +1,6 @@
 import json
 from django.conf import settings
+from django.db.models import Q
 from django.utils import timezone
 from rest_framework import status, serializers
 from rest_framework.views import APIView
@@ -479,8 +480,43 @@ class MarketplaceToolsView(APIView):
     permission_classes = [AllowAny]
 
     def get(self, request, *args, **kwargs):
-        tools = CustomTool.objects.filter(is_public=True).order_by('-created_at')
+        tools = CustomTool.objects.filter(is_public=True)
+        q = (request.query_params.get('q') or '').strip()
+        if q:
+            tools = tools.filter(
+                Q(title__icontains=q) | Q(description__icontains=q) | Q(tasks__icontains=q) | Q(slug__icontains=q)
+            )
+        tools = tools.order_by('-created_at')
         serializer = CustomToolPublicSerializer(tools, many=True)
+        return Response(serializer.data, status=status.HTTP_200_OK)
+
+
+class ToolDetailBySlugView(APIView):
+    """
+    GET /api/tools/detail/<slug>/
+    Returns details for a single CustomTool by slug.
+    Public tools are accessible without authentication for SSR/SEO.
+    Private tools are only accessible to their authenticated author.
+    """
+    permission_classes = [AllowAny]
+
+    def get(self, request, slug, *args, **kwargs):
+        tool = CustomTool.objects.filter(slug=slug).first()
+        if not tool:
+            return Response({"error": "Tool not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        is_authenticated = bool(getattr(request.user, 'is_authenticated', False))
+        caller_id = getattr(request.user, 'user_id', None) if is_authenticated else None
+        is_owner = bool(caller_id and tool.author_id and caller_id == tool.author_id)
+        is_staff = bool(is_authenticated and getattr(request.user, 'is_staff', False))
+
+        if not tool.is_public and not (is_owner or is_staff):
+            return Response({"error": "Tool not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        if is_owner or is_staff:
+            serializer = CustomToolSerializer(tool, context={'request': request})
+        else:
+            serializer = CustomToolPublicSerializer(tool)
         return Response(serializer.data, status=status.HTTP_200_OK)
 
 
@@ -491,6 +527,7 @@ class MyToolsView(APIView):
     Optional query parameters:
       - ?author_id=<author_id> (e.g. ?author_id=user_dev)
       - ?is_public=false (or true)
+      - ?q=<search_query>
     Returns complete tool schemas, configurations, and webhook URLs.
     """
     permission_classes = [IsAuthenticated]
@@ -498,6 +535,7 @@ class MyToolsView(APIView):
     def get(self, request, *args, **kwargs):
         author_id = getattr(request.user, 'user_id', None) or request.query_params.get('author_id') or request.headers.get('X-User-Id')
         is_public_param = request.query_params.get('is_public')
+        q = (request.query_params.get('q') or '').strip()
 
         qs = CustomTool.objects.all()
         if author_id:
@@ -509,6 +547,11 @@ class MyToolsView(APIView):
         elif not author_id:
             # Default to private tools if neither author nor is_public is explicitly passed
             qs = qs.filter(is_public=False)
+
+        if q:
+            qs = qs.filter(
+                Q(title__icontains=q) | Q(description__icontains=q) | Q(tasks__icontains=q) | Q(slug__icontains=q)
+            )
 
         tools = qs.order_by('-created_at')
         serializer = CustomToolSerializer(tools, many=True, context={'request': request})

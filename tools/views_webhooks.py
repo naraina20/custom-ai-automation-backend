@@ -23,6 +23,24 @@ from .services.user_service import UserService
 from .services.email_service import EmailService
 
 
+DRIVE_FILE_CONFIG_KEYS = (
+    'google_file_id',
+    'google_file_name',
+    'google_file_mime',
+    'google_file_url',
+    'google_file_id_status',
+    'file_products',
+)
+
+
+def strip_drive_file_keys_from_config(config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Remove Drive Picker file metadata from config_data; SharedUserAsset is the source of truth."""
+    cleaned = dict(config or {})
+    for key in DRIVE_FILE_CONFIG_KEYS:
+        cleaned.pop(key, None)
+    return cleaned
+
+
 def get_active_shared_assets_for_deployment(deployment: Optional[UserToolDeployment]) -> List[Dict[str, Any]]:
     """Return JSON-serializable active SharedUserAsset rows linked to a deployment."""
     if not deployment:
@@ -136,7 +154,7 @@ class UserToolDeployView(APIView):
         serializer.is_valid(raise_exception=True)
         tool_id = serializer.validated_data['tool_id']
         user_id = getattr(request.user, 'user_id', None) or request.headers.get('X-User-Id') or serializer.validated_data['user_id']
-        config_data = serializer.validated_data.get('config_data', {})
+        config_data = strip_drive_file_keys_from_config(serializer.validated_data.get('config_data', {}))
 
         tool = CustomTool.objects.filter(id=tool_id).first()
         if not tool:
@@ -240,9 +258,9 @@ class UserToolDeployView(APIView):
         effective_user_id = deployment.user_id or caller_user_id
         update_fields = ['updated_at']
 
-        merged_config = dict(deployment.config_data or {})
+        merged_config = strip_drive_file_keys_from_config(deployment.config_data)
         if 'config_data' in data:
-            merged_config.update(data['config_data'] or {})
+            merged_config.update(strip_drive_file_keys_from_config(data['config_data']))
 
         if 'requires_hitl' in data:
             deployment.requires_hitl = bool(data['requires_hitl'])
@@ -263,20 +281,16 @@ class UserToolDeployView(APIView):
                 None if not raw_drive_mode or raw_drive_mode == 'none' else raw_drive_mode
             )
             update_fields.append('drive_file_mode')
-            if deployment.drive_file_mode is None:
-                for stale_key in ('google_file_id', 'google_file_name', 'google_file_mime', 'google_file_url'):
-                    merged_config.pop(stale_key, None)
-                merged_config['file_products'] = []
 
         if 'google_email' in data:
             deployment.google_email = data['google_email']
             update_fields.append('google_email')
 
-        if 'google_app_password' in data:
-            deployment.google_app_password = data['google_app_password']
-            update_fields.append('google_app_password')
-        elif data.get('email_service') and data['email_service'] != UserToolDeployment.EmailService.APP_PASSWORD:
+        if data.get('email_service') and data['email_service'] != UserToolDeployment.EmailService.APP_PASSWORD:
             deployment.google_app_password = ''
+            update_fields.append('google_app_password')
+        elif (data.get('google_app_password') or '').strip():
+            deployment.google_app_password = data['google_app_password'].strip()
             update_fields.append('google_app_password')
 
         deployment.config_data = merged_config
@@ -857,13 +871,6 @@ def check_and_sync_google_file_access(deployment, asset=None, user_id=None):
                     target_asset.mime_type = file_data.get("mimeType")
                 target_asset.save(update_fields=["is_active", "is_verified", "verified_at", "last_error", "asset_name", "mime_type", "updated_at"])
 
-            if deployment:
-                deployment.config_data = deployment.config_data or {}
-                deployment.config_data["google_file_id"] = saved_file_id
-                deployment.config_data["google_file_name"] = target_asset.asset_name if target_asset else file_data.get("name")
-                deployment.config_data.pop("google_file_id_status", None)
-                deployment.save(update_fields=["config_data", "updated_at"])
-
             return True, target_asset, None
 
         elif resp.status_code in [403, 404]:
@@ -873,11 +880,6 @@ def check_and_sync_google_file_access(deployment, asset=None, user_id=None):
                 target_asset.is_verified = False
                 target_asset.last_error = f"{err_detail} (HTTP {resp.status_code})"
                 target_asset.save(update_fields=["is_active", "is_verified", "last_error", "updated_at"])
-
-            if deployment:
-                deployment.config_data = deployment.config_data or {}
-                deployment.config_data["google_file_id_status"] = "revoked"
-                deployment.save(update_fields=["config_data", "updated_at"])
 
             return False, target_asset, err_detail
         else:
@@ -1131,12 +1133,12 @@ class FailedWebhookFileSelectView(APIView):
         asset.verified_at = timezone.now()
         asset.save()
 
-        # 3. Update deployment config_data
-        deployment.config_data = deployment.config_data or {}
-        deployment.config_data["google_file_id"] = file_id
-        deployment.config_data["google_file_name"] = asset.asset_name
-        deployment.config_data.pop("google_file_id_status", None)
-        deployment.save(update_fields=["config_data", "updated_at"])
+        # 3. Clean any legacy Drive file keys from config_data (SharedUserAsset holds the link)
+        if deployment.config_data:
+            cleaned_cfg = strip_drive_file_keys_from_config(deployment.config_data)
+            if cleaned_cfg != deployment.config_data:
+                deployment.config_data = cleaned_cfg
+                deployment.save(update_fields=["config_data", "updated_at"])
 
         # 4. Serialize
         connected_asset_data = {
@@ -1468,11 +1470,11 @@ class FailedWebhookRetryView(APIView):
             asset.verified_at = timezone.now()
             asset.save()
 
-            deployment.config_data = deployment.config_data or {}
-            deployment.config_data["google_file_id"] = clean_file_id
-            deployment.config_data["google_file_name"] = asset.asset_name
-            deployment.config_data.pop("google_file_id_status", None)
-            deployment.save(update_fields=["config_data", "updated_at"])
+            if deployment.config_data:
+                cleaned_cfg = strip_drive_file_keys_from_config(deployment.config_data)
+                if cleaned_cfg != deployment.config_data:
+                    deployment.config_data = cleaned_cfg
+                    deployment.save(update_fields=["config_data", "updated_at"])
 
             extra_config["google_file_id"] = clean_file_id
             extra_config["google_file_name"] = asset.asset_name
